@@ -32,6 +32,8 @@ public sealed record SqliteVecCandidateQuery
     public IReadOnlyList<string>? IncludeFields { get; init; }
     public IReadOnlyDictionary<string, float>? QueryFieldWeights { get; init; }
     public SqliteVecStorageKind StorageKind { get; init; } = SqliteVecStorageKind.Float32;
+    /// <summary>Opt in to selecting exact-scan row IDs/distances before hydrating bounded record payloads. Requires a vec0 table with its SQLite rowid available; does not change KNN eligibility.</summary>
+    public bool UseNarrowExactScan { get; init; }
 }
 
 public static class SqliteVecConnectionExtensions
@@ -189,7 +191,32 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
             }
 
             var distance = $"vec_distance_cosine({vectorColumn}, {vectorConstructor}($ote_query))";
-            sql = $"""
+            if (candidateQuery.UseNarrowExactScan)
+            {
+                var hydratedWeight = candidateQuery.FieldWeightColumn is null ? "CAST(1.0 AS REAL)" : $"ote_payload.{weight}";
+                sql = $"""
+                    WITH ote_exact_winners AS MATERIALIZED (
+                        SELECT rowid AS ote_vector_rowid,
+                               {distance} AS ote_distance
+                        FROM {table}
+                        WHERE {string.Join(" AND ", where)}
+                        ORDER BY ote_distance
+                        LIMIT $ote_candidate_count
+                    )
+                    SELECT ote_payload.{itemKey},
+                           ote_payload.{fieldName},
+                           ote_payload.{recordJson},
+                           {hydratedWeight},
+                           1.0 - ote_exact_winners.ote_distance AS native_similarity
+                    FROM ote_exact_winners
+                    JOIN {table} AS ote_payload ON ote_payload.rowid = ote_exact_winners.ote_vector_rowid
+                    ORDER BY ote_exact_winners.ote_distance
+                    """;
+                retrievalMode = $"{candidateQuery.StorageKind}/FilteredExactScan/NarrowPayload";
+            }
+            else
+            {
+                sql = $"""
                 WITH filtered AS MATERIALIZED (
                     SELECT {itemKey} AS ote_item_key,
                            {fieldName} AS ote_field_name,
@@ -208,7 +235,8 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
                 ORDER BY ote_distance
                 LIMIT $ote_candidate_count
                 """;
-            retrievalMode = $"{candidateQuery.StorageKind}/FilteredExactScan";
+                retrievalMode = $"{candidateQuery.StorageKind}/FilteredExactScan";
+            }
             filterToBind = portableFilter;
         }
 

@@ -50,7 +50,9 @@ if (lexical.Results.Count == 0 || lexical.Results[0].Item != "backup")
 
 await VerifyStorageAsync("float[4] distance_metric=cosine", SqliteVecStorageKind.Float32, "f32");
 await VerifyStorageAsync("int8[4] distance_metric=cosine", SqliteVecStorageKind.Int8, "i8");
-Console.WriteLine($"PASS SQLite/sqlite-vec {capabilities.Version} FP32 + INT8 + FTS5 BM25 + filtering + exact-filter fallback + hybrid RRF integration.");
+await VerifyNarrowExactScanAsync(SqliteVecStorageKind.Float32, "f32");
+await VerifyNarrowExactScanAsync(SqliteVecStorageKind.Int8, "i8");
+Console.WriteLine($"PASS SQLite/sqlite-vec {capabilities.Version} FP32 + INT8 + FTS5 BM25 + filtering + exact-filter fallback + hybrid RRF + opt-in narrow exact-scan equivalence integration.");
 
 async Task VerifyStorageAsync(string vectorDefinition, SqliteVecStorageKind storageKind, string suffix)
 {
@@ -140,7 +142,79 @@ async Task VerifyStorageAsync(string vectorDefinition, SqliteVecStorageKind stor
     }
 }
 
-async Task InsertAsync(string table, string itemId, int tenantId, TextEmbedding embedding, SqliteVecStorageKind storageKind)
+async Task VerifyNarrowExactScanAsync(SqliteVecStorageKind storageKind, string suffix)
+{
+    var table = $"narrow_candidates_{suffix}";
+    var vectorDefinition = storageKind == SqliteVecStorageKind.Int8 ? "int8[4]" : "float[4]";
+    await using (var create = connection.CreateCommand())
+    {
+        create.CommandText = $"CREATE VIRTUAL TABLE {table} USING vec0(item_id text,field_name text,fingerprint text,embedding {vectorDefinition} distance_metric=cosine,+record_json text,+field_weight float,tenant_id integer)";
+        await create.ExecuteNonQueryAsync();
+    }
+    const string fingerprint = "narrow-audit-space";
+    var payload = new string('x', 8192);
+    await InsertAsync(table, "duplicate", 1, TextEmbeddingFor([1f, 0f, 0f, 0f], fingerprint, 0) with { Text = payload + "first" }, storageKind);
+    await InsertAsync(table, "duplicate", 1, TextEmbeddingFor([1f, 0f, 0f, 0f], fingerprint, 0) with { Text = payload + "second" }, storageKind, "title", 1.5);
+    await InsertAsync(table, "tie-a", 1, TextEmbeddingFor([1f, 0f, 0f, 0f], fingerprint, 0) with { Text = payload + "tie-a" }, storageKind);
+    await InsertAsync(table, "tie-b", 1, TextEmbeddingFor([1f, 0f, 0f, 0f], fingerprint, 0) with { Text = payload + "tie-b" }, storageKind);
+    await InsertAsync(table, "far", 1, TextEmbeddingFor([0.6f, 0.8f, 0f, 0f], fingerprint, 0) with { Text = payload + "far" }, storageKind);
+    await InsertAsync(table, "other-tenant", 2, TextEmbeddingFor([1f, 0f, 0f, 0f], fingerprint, 0) with { Text = payload + "other" }, storageKind);
+    await InsertAsync(table, "foreign-space", 1, TextEmbeddingFor([1f, 0f, 0f, 0f], "foreign", 0) with { Text = payload + "foreign" }, storageKind);
+    var query = new QueryEmbedding { Vector = EmbeddingVector.FromFloat32([1f, 0f, 0f, 0f]), Identity = Identity(fingerprint), SourceTokenCount = 1, InputTokenCount = 1 };
+    var mapping = new SqliteVecCandidateQuery
+    {
+        Table = table, ItemKeyColumn = "item_id", FieldNameColumn = "field_name", FingerprintColumn = "fingerprint", VectorColumn = "embedding",
+        RecordJsonColumn = "record_json", FieldWeightColumn = "field_weight", StorageKind = storageKind,
+        FilterColumns = new Dictionary<string, string> { ["TenantId"] = "tenant_id" },
+        Filter = SearchFilter.Or(SearchFilter.Equal("TenantId", 1), SearchFilter.Equal("TenantId", 999))
+    };
+    SqliteVecCandidateQuery[] variants =
+    [
+        mapping,
+        mapping with { Filter = null, AdditionalWhereSql = "tenant_id=$audit_tenant" },
+        mapping with { IncludeFields = ["content", "title"] },
+        mapping with { IncludeFields = ["title"], QueryFieldWeights = new Dictionary<string, float> { ["title"] = 2f } },
+        mapping with { FieldWeightColumn = null },
+        mapping with { AdditionalWhereSql = "1=0" }
+    ];
+    foreach (var variant in variants)
+    {
+        foreach (var count in new[] { 1, 2, 5, 20 })
+        {
+            var options = new DatabaseSemanticSearchOptions { Top = 1, CandidateCount = count };
+            var full = await search.FindCandidatesAsync<string>(connection, query, variant, options, Configure);
+            var narrow = await search.FindCandidatesAsync<string>(connection, query, variant with { UseNarrowExactScan = true }, options, Configure);
+            if (full.Candidates.Count != narrow.Candidates.Count || narrow.Retrieval.Approximate ||
+                !narrow.Retrieval.Mode.Contains("/NarrowPayload", StringComparison.Ordinal))
+                throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan candidate count/mode mismatch.");
+            for (var index = 0; index < full.Candidates.Count; index++)
+            {
+                var expected = full.Candidates[index];
+                var actual = narrow.Candidates[index];
+                if (expected.ItemKey != actual.ItemKey || expected.FieldName != actual.FieldName ||
+                    expected.FieldWeight != actual.FieldWeight || expected.NativeSimilarity != actual.NativeSimilarity ||
+                    EmbeddingSerializer.SerializeJson(expected.Embedding) != EmbeddingSerializer.SerializeJson(actual.Embedding))
+                    throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan changed winner or payload at {index} (count {count}).");
+                if (actual.ItemKey is "other-tenant" or "foreign-space")
+                    throw new InvalidOperationException("Narrow scan widened metadata or embedding-space eligibility.");
+            }
+        }
+        void Configure(SqliteCommand command)
+        {
+            if (variant.AdditionalWhereSql?.Contains("$audit_tenant", StringComparison.Ordinal) == true)
+                command.Parameters.AddWithValue("$audit_tenant", 1);
+        }
+    }
+
+    var searchOptions = new DatabaseSemanticSearchOptions { Top = 4, CandidateCount = 10 };
+    var baselineResults = await search.SearchAsync<string>(connection, query, mapping, searchOptions);
+    var narrowResults = await search.SearchAsync<string>(connection, query, mapping with { UseNarrowExactScan = true }, searchOptions);
+    if (!baselineResults.Results.Select(result => (result.Item, result.Score))
+        .SequenceEqual(narrowResults.Results.Select(result => (result.Item, result.Score))))
+        throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan changed reranked results.");
+}
+
+async Task InsertAsync(string table, string itemId, int tenantId, TextEmbedding embedding, SqliteVecStorageKind storageKind, string field = "content", double fieldWeight = 1.0)
 {
     await using var insert = connection.CreateCommand();
     var constructor = storageKind == SqliteVecStorageKind.Int8 ? "vec_int8" : "vec_f32";
@@ -149,14 +223,14 @@ async Task InsertAsync(string table, string itemId, int tenantId, TextEmbedding 
         VALUES ($item, $field, $fingerprint, {constructor}($embedding), $json, $weight, $tenant)
         """;
     insert.Parameters.AddWithValue("$item", itemId);
-    insert.Parameters.AddWithValue("$field", "content");
+    insert.Parameters.AddWithValue("$field", field);
     insert.Parameters.AddWithValue("$fingerprint", embedding.Identity.EmbeddingSpaceFingerprint);
     var vector = storageKind == SqliteVecStorageKind.Int8
         ? embedding.Vector.ConvertTo(EmbeddingVectorFormat.Int8)
         : embedding.Vector.ConvertTo(EmbeddingVectorFormat.Float32);
     insert.Parameters.Add("$embedding", SqliteType.Blob).Value = vector.Data;
     insert.Parameters.AddWithValue("$json", EmbeddingSerializer.SerializeJson(embedding));
-    insert.Parameters.AddWithValue("$weight", 1.0);
+    insert.Parameters.AddWithValue("$weight", fieldWeight);
     insert.Parameters.AddWithValue("$tenant", tenantId);
     await insert.ExecuteNonQueryAsync();
 }
