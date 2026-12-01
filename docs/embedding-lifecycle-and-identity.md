@@ -13,6 +13,8 @@ Each admitted embedding operation owns one immutable model generation: its token
 | Operation admitted after publication | Uses the replacement generation. |
 | A second model update | Waits until the previous update finishes retiring its old generation. |
 
+Caller cancellation can prevent publication before a remote artifact promotion commits. Once its cache pointer commits, the live service publishes the matching generation even if the caller cancels. Service disposal still closes admission and prevents publication into a disposed service.
+
 The update task waits for old operations to drain and for old native resources to be disposed. New requests can use the replacement while that drain is in progress. Consequently, an update can remain incomplete even though `ModelInfo` already describes the replacement. No long-held service lock is needed during inference or draining.
 
 Each managed snapshot stays protected by an independent `ModelArtifacts.NET` snapshot lease until its generation has drained and its runtime and tokenizer have been disposed. Candidate promotion releases the candidate lease without releasing that independent generation lease. Cache cleanup can therefore run concurrently in other processes without deleting a live managed generation's files.

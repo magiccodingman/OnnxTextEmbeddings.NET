@@ -146,6 +146,7 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
     private readonly EmbeddingArtifactManager modelArtifacts;
     private readonly ILogger<TextEmbeddingService> logger;
     private readonly Func<ModelSnapshot, EmbeddingOnnxExecutor, EmbeddingRuntime> createRuntime;
+    private readonly Func<ModelCandidate, CancellationToken, Task> promoteCandidate;
     private readonly SemaphoreSlim _initializationLock = new(1, 1);
     private readonly object _lifecycleGate = new();
     private readonly CancellationTokenSource _lifetime = new();
@@ -166,11 +167,13 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
         OnnxTextEmbeddingsOptions options,
         EmbeddingArtifactManager modelArtifacts,
         ILogger<TextEmbeddingService> logger,
-        Func<ModelSnapshot, EmbeddingOnnxExecutor, EmbeddingRuntime>? createRuntime)
+        Func<ModelSnapshot, EmbeddingOnnxExecutor, EmbeddingRuntime>? createRuntime,
+        Func<ModelCandidate, CancellationToken, Task>? promoteCandidate = null)
     {
         this.options = options;
         this.modelArtifacts = modelArtifacts;
         this.logger = logger;
+        this.promoteCandidate = promoteCandidate ?? modelArtifacts.PromoteAsync;
         this.createRuntime = createRuntime ?? ((snapshot, executor) =>
             new EmbeddingRuntime(snapshot.ModelPath, executor, options.Inference.ToRuntimeOptions()));
     }
@@ -285,13 +288,17 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
             var validationInput = candidateGeneration.Tokenizer.EncodeModelInput("validation");
             _ = await RunInferenceAsync(candidateGeneration.Runtime, validationInput, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            await modelArtifacts.PromoteAsync(candidate, token).ConfigureAwait(false);
+            var commitsArtifactPointer = candidate.RequiresPromotion;
+            await promoteCandidate(candidate, token).ConfigureAwait(false);
 
             EmbeddingModelGeneration activated;
             lock (_lifecycleGate)
             {
                 ThrowIfDisposed();
-                token.ThrowIfCancellationRequested();
+                // A successful remote promotion has already committed the cache pointer.
+                // Publish the matching serving generation even if the caller canceled after that point.
+                if (!commitsArtifactPointer)
+                    token.ThrowIfCancellationRequested();
                 previous = _generation;
                 activated = candidateGeneration;
                 _generation = activated;
