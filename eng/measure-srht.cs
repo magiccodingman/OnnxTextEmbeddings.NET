@@ -2,6 +2,7 @@
 // dotnet run --file eng/measure-srht.cs -c Release -p:UseLocalStackDependencies=true
 // The friend assembly name permits measuring the numeric transform without the public serialization wrapper.
 #:property AssemblyName=OnnxTextEmbeddings.Tests
+#:property TieredCompilation=false
 #:project ../src/OnnxTextEmbeddings/OnnxTextEmbeddings.csproj
 
 using System.Buffers.Binary;
@@ -14,7 +15,7 @@ using OnnxTextEmbeddings;
 
 var cases = new[] { (384, 128), (768, 256), (1024, 512), (2048, 512), (2048, 1024) };
 var random = new Random(77392);
-var results = new List<object>();
+var results = new List<ProbeResult>();
 var comparisons = 0;
 foreach (var (sourceDimensions, outputDimensions) in cases)
 {
@@ -52,36 +53,61 @@ foreach (var (sourceDimensions, outputDimensions) in cases)
     }
     var oldMedian = baseline.Select(value => value.MicrosecondsPerCall).Order().ElementAt(2);
     var newMedian = cached.Select(value => value.MicrosecondsPerCall).Order().ElementAt(2);
-    results.Add(new
-    {
-        source_dimensions = sourceDimensions,
-        output_dimensions = outputDimensions,
-        first_production_call_ms = setup.Elapsed.TotalMilliseconds,
-        exact_equal_vectors = inputs.Length,
-        calls_per_batch = 200,
-        batches = 5,
-        uncached_median_us = oldMedian,
-        production_cache_median_us = newMedian,
-        relative_speedup = oldMedian / newMedian,
-        uncached_bytes_per_call = baseline[0].AllocatedBytesPerCall,
-        production_cache_bytes_per_call = cached[0].AllocatedBytesPerCall,
-        baseline_batches = baseline,
-        production_batches = cached
-    });
+    results.Add(new ProbeResult(sourceDimensions, outputDimensions, setup.Elapsed.TotalMilliseconds,
+        inputs.Length, oldMedian, newMedian, baseline, cached));
 }
-Console.WriteLine(JsonSerializer.Serialize(new
+// Write the small, explicit report schema without reflection-based serialization so this helper
+// remains compatible with the repository's trimming and native-AOT analyzers. Reporting happens
+// after every measurement and does not contribute to the recorded per-call allocation or timing.
+using var report = new MemoryStream();
+using (var writer = new Utf8JsonWriter(report, new JsonWriterOptions { Indented = true }))
 {
-    description = "Warm numeric SRHT-v1 only: frozen pre-cache algorithm versus production bounded plan cache, including cache lookup. No ONNX inference, public serialization wrapper, or retrieval quality measured. First-call time includes JIT/setup and may reuse an already cached source dimension.",
-    runtime = RuntimeInformation.FrameworkDescription,
-    os = RuntimeInformation.OSDescription,
-    architecture = RuntimeInformation.ProcessArchitecture.ToString(),
-    processor_count = Environment.ProcessorCount,
-    measured_utc = DateTimeOffset.UtcNow,
-    baseline_commit = "7d8082b81a053323d20166d9030a773c8ebc7707",
-    production_assembly_version = typeof(EmbeddingDimensionReduction).Assembly.GetName().Version?.ToString(),
-    exact_comparisons = comparisons,
-    results
-}, new JsonSerializerOptions { WriteIndented = true }));
+    writer.WriteStartObject();
+    writer.WriteString("description", "Warm numeric SRHT-v1 only: frozen pre-cache algorithm versus production bounded plan cache, including cache lookup. No ONNX inference, public serialization wrapper, or retrieval quality measured. First-call time includes JIT/setup and may reuse an already cached source dimension.");
+    writer.WriteString("runtime", RuntimeInformation.FrameworkDescription);
+    writer.WriteString("os", RuntimeInformation.OSDescription);
+    writer.WriteString("architecture", RuntimeInformation.ProcessArchitecture.ToString());
+    writer.WriteNumber("processor_count", Environment.ProcessorCount);
+    writer.WriteString("measured_utc", DateTimeOffset.UtcNow);
+    writer.WriteString("baseline_commit", "7d8082b81a053323d20166d9030a773c8ebc7707");
+    writer.WriteString("production_assembly_version", typeof(EmbeddingDimensionReduction).Assembly.GetName().Version?.ToString());
+    writer.WriteNumber("exact_comparisons", comparisons);
+    writer.WriteStartArray("results");
+    foreach (var result in results)
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("source_dimensions", result.SourceDimensions);
+        writer.WriteNumber("output_dimensions", result.OutputDimensions);
+        writer.WriteNumber("first_production_call_ms", result.FirstProductionCallMilliseconds);
+        writer.WriteNumber("exact_equal_vectors", result.ExactEqualVectors);
+        writer.WriteNumber("calls_per_batch", 200);
+        writer.WriteNumber("batches", result.Baseline.Count);
+        writer.WriteNumber("uncached_median_us", result.UncachedMedianMicroseconds);
+        writer.WriteNumber("production_cache_median_us", result.CachedMedianMicroseconds);
+        writer.WriteNumber("relative_speedup", result.UncachedMedianMicroseconds / result.CachedMedianMicroseconds);
+        writer.WriteNumber("uncached_bytes_per_call", result.Baseline[0].AllocatedBytesPerCall);
+        writer.WriteNumber("production_cache_bytes_per_call", result.Production[0].AllocatedBytesPerCall);
+        WriteMeasurements(writer, "baseline_batches", result.Baseline);
+        WriteMeasurements(writer, "production_batches", result.Production);
+        writer.WriteEndObject();
+    }
+    writer.WriteEndArray();
+    writer.WriteEndObject();
+}
+Console.WriteLine(Encoding.UTF8.GetString(report.ToArray()));
+
+static void WriteMeasurements(Utf8JsonWriter writer, string name, IReadOnlyList<Measurement> measurements)
+{
+    writer.WriteStartArray(name);
+    foreach (var measurement in measurements)
+    {
+        writer.WriteStartObject();
+        writer.WriteNumber("MicrosecondsPerCall", measurement.MicrosecondsPerCall);
+        writer.WriteNumber("AllocatedBytesPerCall", measurement.AllocatedBytesPerCall);
+        writer.WriteEndObject();
+    }
+    writer.WriteEndArray();
+}
 
 static float[] Cached(float[] input, int outputDimensions) =>
     EmbeddingDimensionReduction.Reduce(input, outputDimensions, EmbeddingDimensionReductionStrategy.SrhtV1);
@@ -150,3 +176,12 @@ static ulong Hash(string domain, int dimensions, int index) =>
 
 readonly record struct Coordinate(int Index, ulong Key);
 readonly record struct Measurement(double MicrosecondsPerCall, double AllocatedBytesPerCall);
+readonly record struct ProbeResult(
+    int SourceDimensions,
+    int OutputDimensions,
+    double FirstProductionCallMilliseconds,
+    int ExactEqualVectors,
+    double UncachedMedianMicroseconds,
+    double CachedMedianMicroseconds,
+    IReadOnlyList<Measurement> Baseline,
+    IReadOnlyList<Measurement> Production);

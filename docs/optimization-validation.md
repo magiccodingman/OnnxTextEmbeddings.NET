@@ -16,6 +16,34 @@ dotnet test tests/OnnxTextEmbeddings.Tests/OnnxTextEmbeddings.Tests.csproj \
   --filter FullyQualifiedName~SrhtPlanCacheTests
 ```
 
+### Measured production-cache result
+
+The standalone probe in [`eng/measure-srht.cs`](../eng/measure-srht.cs) compares a frozen pre-cache numerical implementation with the actual production cache, including its lookup and locking cost. It checks exact FP32 bits before timing, warms both paths, then alternates five baseline and production batches of 200 calls. Tiered compilation is disabled so later cases do not benefit from a different JIT tier than earlier ones.
+
+On December 1, 2026, the probe passed **320 of 320 exact vector comparisons** on .NET 10.0.15, Debian 13, x64. The process reported one available processor (`DOTNET_PROCESSOR_COUNT=1`), and its managed heap was capped at 256 MiB for the constrained review host. The following values are medians from that one host; allocations are per-call measurements rounded to bytes.
+
+| Dimensions | Uncached time | Production cache time | Relative speed | Uncached allocation | Cached allocation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 384 → 128 | 631.93 µs | 2.76 µs | 228.8× | 232,597 B | 4,656 B |
+| 768 → 256 | 1,241.48 µs | 5.61 µs | 221.2× | 464,725 B | 9,264 B |
+| 1024 → 512 | 1,479.10 µs | 6.83 µs | 216.5× | 534,661 B | 10,288 B |
+| 2048 → 512 | 3,172.28 µs | 12.82 µs | 247.4× | 1,067,141 B | 18,480 B |
+| 2048 → 1024 | 3,302.80 µs | 14.83 µs | 222.7× | 1,077,381 B | 20,528 B |
+
+The large difference comes from removing per-vector SHA-256 sign generation and coordinate sorting. These are **warm numerical transform measurements**, with about 98% less per-call allocation in these cases. They do not measure ONNX inference, the public serialization wrapper, cold plan construction, concurrent service throughput, or retrieval quality. Retained plan memory is bounded separately as described above.
+
+Full individual batches, environment metadata, the frozen baseline commit, and a SHA-256 of the measured production assembly are recorded in [`srht-production-2026-12-01.json`](benchmarks/srht-production-2026-12-01.json). The review host's file-app restore timed out under resource contention, so this recorded run compiled the same probe directly with the SDK compiler against the clean Release core assembly; the actual numeric production code was not replaced with a cache prototype.
+
+The documented file-app command was subsequently verified with `UseReviewStackPackages=true` against the pinned companion packages: it exited successfully, produced valid JSON and passed all 320 exact comparisons. Its explicit JSON writer keeps the trimming/AOT analyzers enabled without reflection-serialization warnings. CI also runs the file app and uploads its report.
+
+To reproduce with the .NET 10 SDK and sibling source checkouts:
+
+```bash
+dotnet run --file eng/measure-srht.cs -c Release -p:UseLocalStackDependencies=true
+```
+
+Omit the local-stack property when using the coordinated fixed packages. The file app disables tiered compilation itself; use the JSON's environment controls when comparing closely with the recorded run. The first-call timing includes setup/JIT and may reuse a source-dimension plan from an earlier case, so it should not be interpreted as a separate cold-start benchmark.
+
 ## Document work admission
 
 The document path uses at most `TotalConcurrentRequests` asynchronous chunk workers for one document. Previously it created one task per chunk and let all those tasks compete to write to the bounded runtime queue. A bounded queue alone did not bound the number of waiting tasks.

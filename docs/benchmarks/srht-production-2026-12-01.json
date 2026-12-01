@@ -1,0 +1,306 @@
+{
+  "description": "Warm numeric SRHT-v1 only: frozen pre-cache algorithm versus production bounded plan cache, including cache lookup. No ONNX inference, public serialization wrapper, or retrieval quality measured. First-call time includes JIT/setup and may reuse an already cached source dimension.",
+  "runtime": ".NET 10.0.15",
+  "os": "Debian GNU/Linux 13 (trixie)",
+  "architecture": "X64",
+  "processor_count": 1,
+  "measured_utc": "2026-12-01T05:34:52.5119954+00:00",
+  "baseline_commit": "7d8082b81a053323d20166d9030a773c8ebc7707",
+  "production_assembly_version": "1.0.0.0",
+  "exact_comparisons": 320,
+  "results": [
+    {
+      "source_dimensions": 384,
+      "output_dimensions": 128,
+      "first_production_call_ms": 29.5604,
+      "exact_equal_vectors": 64,
+      "calls_per_batch": 200,
+      "batches": 5,
+      "uncached_median_us": 631.933,
+      "production_cache_median_us": 2.762,
+      "relative_speedup": 228.79543808834177,
+      "uncached_bytes_per_call": 232597.36,
+      "production_cache_bytes_per_call": 4656,
+      "baseline_batches": [
+        {
+          "MicrosecondsPerCall": 692.9975,
+          "AllocatedBytesPerCall": 232597.36
+        },
+        {
+          "MicrosecondsPerCall": 619.636,
+          "AllocatedBytesPerCall": 232597.36
+        },
+        {
+          "MicrosecondsPerCall": 631.933,
+          "AllocatedBytesPerCall": 232594.68
+        },
+        {
+          "MicrosecondsPerCall": 632.852,
+          "AllocatedBytesPerCall": 232597.36
+        },
+        {
+          "MicrosecondsPerCall": 620.371,
+          "AllocatedBytesPerCall": 232597.36
+        }
+      ],
+      "production_batches": [
+        {
+          "MicrosecondsPerCall": 2.762,
+          "AllocatedBytesPerCall": 4656
+        },
+        {
+          "MicrosecondsPerCall": 2.6085000000000003,
+          "AllocatedBytesPerCall": 4656
+        },
+        {
+          "MicrosecondsPerCall": 2.7760000000000002,
+          "AllocatedBytesPerCall": 4656
+        },
+        {
+          "MicrosecondsPerCall": 2.647,
+          "AllocatedBytesPerCall": 4656
+        },
+        {
+          "MicrosecondsPerCall": 2.8255,
+          "AllocatedBytesPerCall": 4656
+        }
+      ]
+    },
+    {
+      "source_dimensions": 768,
+      "output_dimensions": 256,
+      "first_production_call_ms": 1.562,
+      "exact_equal_vectors": 64,
+      "calls_per_batch": 200,
+      "batches": 5,
+      "uncached_median_us": 1241.478,
+      "production_cache_median_us": 5.6114999999999995,
+      "relative_speedup": 221.23817161186852,
+      "uncached_bytes_per_call": 464725.36,
+      "production_cache_bytes_per_call": 9264,
+      "baseline_batches": [
+        {
+          "MicrosecondsPerCall": 1219.226,
+          "AllocatedBytesPerCall": 464725.36
+        },
+        {
+          "MicrosecondsPerCall": 1359.6589999999999,
+          "AllocatedBytesPerCall": 464725.36
+        },
+        {
+          "MicrosecondsPerCall": 1270.902,
+          "AllocatedBytesPerCall": 464725.36
+        },
+        {
+          "MicrosecondsPerCall": 1241.478,
+          "AllocatedBytesPerCall": 464725.36
+        },
+        {
+          "MicrosecondsPerCall": 1227.3295,
+          "AllocatedBytesPerCall": 464725.36
+        }
+      ],
+      "production_batches": [
+        {
+          "MicrosecondsPerCall": 5.804500000000001,
+          "AllocatedBytesPerCall": 9264
+        },
+        {
+          "MicrosecondsPerCall": 5.4704999999999995,
+          "AllocatedBytesPerCall": 9264
+        },
+        {
+          "MicrosecondsPerCall": 5.619,
+          "AllocatedBytesPerCall": 9264
+        },
+        {
+          "MicrosecondsPerCall": 5.438,
+          "AllocatedBytesPerCall": 9264
+        },
+        {
+          "MicrosecondsPerCall": 5.6114999999999995,
+          "AllocatedBytesPerCall": 9264
+        }
+      ]
+    },
+    {
+      "source_dimensions": 1024,
+      "output_dimensions": 512,
+      "first_production_call_ms": 1.5559,
+      "exact_equal_vectors": 64,
+      "calls_per_batch": 200,
+      "batches": 5,
+      "uncached_median_us": 1479.0975,
+      "production_cache_median_us": 6.831,
+      "relative_speedup": 216.5272288098375,
+      "uncached_bytes_per_call": 534661.36,
+      "production_cache_bytes_per_call": 10288,
+      "baseline_batches": [
+        {
+          "MicrosecondsPerCall": 1477.2655,
+          "AllocatedBytesPerCall": 534661.36
+        },
+        {
+          "MicrosecondsPerCall": 1471.17,
+          "AllocatedBytesPerCall": 534661.36
+        },
+        {
+          "MicrosecondsPerCall": 1583.0465,
+          "AllocatedBytesPerCall": 534661.36
+        },
+        {
+          "MicrosecondsPerCall": 1479.0975,
+          "AllocatedBytesPerCall": 534661.36
+        },
+        {
+          "MicrosecondsPerCall": 1482.4465,
+          "AllocatedBytesPerCall": 534658.68
+        }
+      ],
+      "production_batches": [
+        {
+          "MicrosecondsPerCall": 6.7045,
+          "AllocatedBytesPerCall": 10288
+        },
+        {
+          "MicrosecondsPerCall": 6.5325,
+          "AllocatedBytesPerCall": 10288
+        },
+        {
+          "MicrosecondsPerCall": 6.9175,
+          "AllocatedBytesPerCall": 10288
+        },
+        {
+          "MicrosecondsPerCall": 6.831,
+          "AllocatedBytesPerCall": 10288
+        },
+        {
+          "MicrosecondsPerCall": 6.8389999999999995,
+          "AllocatedBytesPerCall": 10288
+        }
+      ]
+    },
+    {
+      "source_dimensions": 2048,
+      "output_dimensions": 512,
+      "first_production_call_ms": 3.4851,
+      "exact_equal_vectors": 64,
+      "calls_per_batch": 200,
+      "batches": 5,
+      "uncached_median_us": 3172.2754999999997,
+      "production_cache_median_us": 12.8205,
+      "relative_speedup": 247.43773643773645,
+      "uncached_bytes_per_call": 1067141.36,
+      "production_cache_bytes_per_call": 18480,
+      "baseline_batches": [
+        {
+          "MicrosecondsPerCall": 2905.5209999999997,
+          "AllocatedBytesPerCall": 1067141.36
+        },
+        {
+          "MicrosecondsPerCall": 3043.913,
+          "AllocatedBytesPerCall": 1067141.36
+        },
+        {
+          "MicrosecondsPerCall": 3251.2845,
+          "AllocatedBytesPerCall": 1067138.68
+        },
+        {
+          "MicrosecondsPerCall": 3268.25,
+          "AllocatedBytesPerCall": 1067141.36
+        },
+        {
+          "MicrosecondsPerCall": 3172.2754999999997,
+          "AllocatedBytesPerCall": 1067141.36
+        }
+      ],
+      "production_batches": [
+        {
+          "MicrosecondsPerCall": 12.433,
+          "AllocatedBytesPerCall": 18480
+        },
+        {
+          "MicrosecondsPerCall": 11.937999999999999,
+          "AllocatedBytesPerCall": 18480
+        },
+        {
+          "MicrosecondsPerCall": 12.8205,
+          "AllocatedBytesPerCall": 18480
+        },
+        {
+          "MicrosecondsPerCall": 12.8705,
+          "AllocatedBytesPerCall": 18480
+        },
+        {
+          "MicrosecondsPerCall": 17.447,
+          "AllocatedBytesPerCall": 18480
+        }
+      ]
+    },
+    {
+      "source_dimensions": 2048,
+      "output_dimensions": 1024,
+      "first_production_call_ms": 0.0146,
+      "exact_equal_vectors": 64,
+      "calls_per_batch": 200,
+      "batches": 5,
+      "uncached_median_us": 3302.8045,
+      "production_cache_median_us": 14.830499999999999,
+      "relative_speedup": 222.7035164020094,
+      "uncached_bytes_per_call": 1077381.36,
+      "production_cache_bytes_per_call": 20528,
+      "baseline_batches": [
+        {
+          "MicrosecondsPerCall": 2916.9565000000002,
+          "AllocatedBytesPerCall": 1077381.36
+        },
+        {
+          "MicrosecondsPerCall": 3302.8045,
+          "AllocatedBytesPerCall": 1077381.36
+        },
+        {
+          "MicrosecondsPerCall": 3426.187,
+          "AllocatedBytesPerCall": 1077381.36
+        },
+        {
+          "MicrosecondsPerCall": 3448.6409999999996,
+          "AllocatedBytesPerCall": 1077381.36
+        },
+        {
+          "MicrosecondsPerCall": 3138.115,
+          "AllocatedBytesPerCall": 1077381.36
+        }
+      ],
+      "production_batches": [
+        {
+          "MicrosecondsPerCall": 14.339500000000001,
+          "AllocatedBytesPerCall": 20528
+        },
+        {
+          "MicrosecondsPerCall": 14.659,
+          "AllocatedBytesPerCall": 20528
+        },
+        {
+          "MicrosecondsPerCall": 15.910499999999999,
+          "AllocatedBytesPerCall": 20528
+        },
+        {
+          "MicrosecondsPerCall": 14.830499999999999,
+          "AllocatedBytesPerCall": 20528
+        },
+        {
+          "MicrosecondsPerCall": 15.9605,
+          "AllocatedBytesPerCall": 20528
+        }
+      ]
+    }
+  ],
+  "execution_notes": {
+    "mode": "Standalone probe compiled directly with SDK 10.0.404 csc against the clean Release production core assembly; file-app restore exceeded the constrained-host time budget.",
+    "tiered_compilation": false,
+    "dotnet_processor_count": 1,
+    "dotnet_gc_heap_hard_limit_bytes": 268435456,
+    "production_core_sha256": "80878ed891d227ee8455addbbf697820c6eeb2a71ff5caaee877df3b01ba1018",
+    "scope": "One host, sequential warmed transforms. Five alternating baseline/production batches of 200 calls. No ONNX inference, public API wrapper, throughput under contention, or retrieval evaluation."
+  }
+}
