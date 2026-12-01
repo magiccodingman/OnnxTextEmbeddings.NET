@@ -22,6 +22,30 @@ public sealed class EmbeddingIdentityTests
     }
 
     [Fact]
+    public async Task LocalExternalTensorWeightsParticipateInEmbeddingIdentity()
+    {
+        // ONNX Identity reads a 1x2 FP32 initializer from external.weights.
+        const string externalModel = "CAg6vwEKJwoHd2VpZ2h0cxISc2VudGVuY2VfZW1iZWRkaW5nIghJZGVudGl0eRIYZml4ZWRfZXh0ZXJuYWxfZW1iZWRkaW5nKi8IAQgCEAFCB3dlaWdodHNqHAoIbG9jYXRpb24SEGV4dGVybmFsLndlaWdodHNwAVojCglpbnB1dF9pZHMSFgoUCAcSEAoCCAEKChIIc2VxdWVuY2ViJAoSc2VudGVuY2VfZW1iZWRkaW5nEg4KDAgBEggKAggBCgIIAkICEA0=";
+        using var one = new NativeEmbeddingFixture();
+        using var two = new NativeEmbeddingFixture();
+        var graphBytes = Convert.FromBase64String(externalModel);
+        File.WriteAllBytes(Path.Combine(one.Directory, "model_a.onnx"), graphBytes);
+        File.WriteAllBytes(Path.Combine(two.Directory, "model_a.onnx"), graphBytes);
+        File.WriteAllBytes(Path.Combine(one.Directory, "external.weights"), [0, 0, 128, 63, 0, 0, 0, 0]);
+        File.WriteAllBytes(Path.Combine(two.Directory, "external.weights"), [0, 0, 0, 0, 0, 0, 128, 63]);
+
+        await using var a = one.CreateService();
+        await using var b = two.CreateService();
+        var queryA = await a.Service.EmbedQueryAsync("alpha", TestContext.Current.CancellationToken);
+        var queryB = await b.Service.EmbedQueryAsync("alpha", TestContext.Current.CancellationToken);
+
+        Assert.Equal([1f, 0f], queryA.Vector.ToFloat32());
+        Assert.Equal([0f, 1f], queryB.Vector.ToFloat32());
+        Assert.Equal(a.Service.ModelInfo!.LegacyEmbeddingSpaceFingerprint, b.Service.ModelInfo!.LegacyEmbeddingSpaceFingerprint);
+        Assert.NotEqual(queryA.Identity.EmbeddingSpaceFingerprint, queryB.Identity.EmbeddingSpaceFingerprint);
+    }
+
+    [Fact]
     public async Task ChangingOnlySelectedGraphActivatesNewGeneration()
     {
         using var fixture = new NativeEmbeddingFixture();

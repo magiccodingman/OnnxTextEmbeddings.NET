@@ -204,8 +204,7 @@ internal sealed class EmbeddingArtifactManager : IDisposable
             model.Revision,
             model.AccessToken),
         ModelSourceKind.LocalDirectory => new LocalDirectoryArtifactSource(
-            model.LocalDirectory ?? throw new ModelSourceException("No local model directory was configured."),
-            RuntimeSelection),
+            model.LocalDirectory ?? throw new ModelSourceException("No local model directory was configured.")),
         ModelSourceKind.HttpManifest => new HttpManifestArtifactSource(
             model.ManifestUri ?? throw new ModelSourceException("No HTTP model manifest URI was configured.")),
         _ => throw new ModelSourceException($"Unsupported model source: {model.SourceKind}.")
@@ -248,9 +247,16 @@ internal sealed class EmbeddingArtifactManager : IDisposable
             .Where(IsEmbeddingFingerprintAsset)
             .OrderBy(path => Path.GetRelativePath(directory, path), StringComparer.Ordinal)
             .ToArray();
+        // Explicit manifests and local model directories can contain external tensors with arbitrary names.
+        // Keep their full snapshot in v2 while retaining the historical suffix filter for v1 inventory.
+        var relativeAssets = snapshot.AssetPaths
+            .Select(path => path.Replace('\\', '/'))
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .ToArray();
+        var currentFiles = relativeAssets.Select(snapshot.GetAssetPath);
         var hashes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
 
-        foreach (var file in legacyFiles)
+        foreach (var file in legacyFiles.Concat(currentFiles).Distinct(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
@@ -266,11 +272,7 @@ internal sealed class EmbeddingArtifactManager : IDisposable
         }
 
         // Canonical relative paths are sorted after separator normalization for OS-independent identity.
-        var assets = snapshot.AssetPaths
-            .Where(IsEmbeddingFingerprintAsset)
-            .Select(path => path.Replace('\\', '/'))
-            .OrderBy(path => path, StringComparer.Ordinal)
-            .Select(relative => (relative, hashes[snapshot.GetAssetPath(relative)]));
+        var assets = relativeAssets.Select(relative => (relative, hashes[snapshot.GetAssetPath(relative)]));
         return (
             EmbeddingSpaceIdentity.Create(
                 Path.GetRelativePath(directory, modelPath).Replace('\\', '/'),

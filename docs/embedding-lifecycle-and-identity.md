@@ -19,7 +19,7 @@ The update task waits for old operations to drain and for old native resources t
 
 Each managed snapshot stays protected by an independent `ModelArtifacts.NET` snapshot lease until its generation has drained and its runtime and tokenizer have been disposed. Candidate promotion releases the candidate lease without releasing that independent generation lease. Cache cleanup can therefore run concurrently in other processes without deleting a live managed generation's files.
 
-Local-directory sources remain caller-owned. Treat their files as immutable while they are in use; publish model changes into a new versioned directory instead of rewriting loaded ONNX files in place. This also protects any later native-session recovery from reloading different bytes at the same path.
+Local-directory sources remain caller-owned. Use a dedicated directory containing only model assets, including any external weights. Treat its files as immutable while they are in use; publish model changes into a new versioned directory instead of rewriting loaded ONNX files in place. This also protects any later native-session recovery from reloading different bytes at the same path.
 
 ## Cancellation and disposal
 
@@ -39,9 +39,9 @@ Newly generated identities have `EmbeddingSpaceIdentityVersion = 2`. Their base 
 - The selected tokenizer's canonical relative path.
 - The effective tokenizer policy: complete text, with serialized truncation and padding disabled.
 - The executor policy: first graph output (FP32), one batch row, mask-aligned mean pooling for token outputs, and L2 normalization.
-- Canonical relative paths and SHA-256 content digests of tracked embedding runtime assets, sorted with ordinal comparison.
+- Canonical relative paths and SHA-256 content digests of all assets in the acquired snapshot, sorted with ordinal comparison.
 
-Absolute installation paths are excluded, so identical selected assets produce the same identity in different installation roots. Other tracked assets are conservatively included: changing an unused tracked file can change the fingerprint. The algorithm favors rejecting a questionable match over declaring incompatible spaces equal.
+Absolute installation paths are excluded, so identical snapshots produce the same identity in different installation roots. Local directories include all files, and HTTP manifest sources include every declared asset. Declare all model files in the manifest, including external tensors with custom names. Automatic Hugging Face selection recognizes the standard runtime suffixes `.onnx`, `.json`, `.txt`, `.model`, `.data`, and `.onnx_data`. Use a curated local directory or a complete HTTP manifest if a model uses other suffixes. A change to an unused snapshot file can also change the fingerprint.
 
 When a source contains multiple ONNX graphs, set `Model.ModelFile` explicitly unless a unique `model.onnx` supplies the unambiguous default. Multiple `tokenizer.json` files are rejected; provide a source containing the one tokenizer appropriate to the selected graph.
 
