@@ -109,9 +109,23 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
         ArgumentNullException.ThrowIfNull(candidateQuery);
         if (connection.State != System.Data.ConnectionState.Open)
             throw new InvalidOperationException("The SqliteConnection must already be open.");
-        _ = await connection.GetSqliteVecCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
         options ??= new DatabaseSemanticSearchOptions();
         var candidateCount = options.ResolveCandidateCount();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (candidateQuery.IncludeFields is { Count: 0 })
+            return new SemanticCandidateBatch<TKey>
+            {
+                Candidates = Array.Empty<SemanticCandidate<TKey>>(),
+                Retrieval = new SemanticCandidateRetrievalInfo
+                {
+                    Provider = "SQLite/sqlite-vec",
+                    Mode = $"{candidateQuery.StorageKind}/NoFields",
+                    RequestedCandidateCount = candidateCount,
+                    ReturnedCandidateCount = 0,
+                    Approximate = false
+                }
+            };
+        _ = await connection.GetSqliteVecCapabilitiesAsync(cancellationToken).ConfigureAwait(false);
 
         var table = QuoteIdentifier(candidateQuery.Table);
         var itemKey = QuoteIdentifier(candidateQuery.ItemKeyColumn);
@@ -126,7 +140,8 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
 
         var portableFilter = SearchFilterSqlCompiler.Compile(
             candidateQuery.Filter,
-            logical => QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical)));
+            logical => QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical)),
+            SearchFilterSqlDialect.Sqlite);
 
         var reservedKnnColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -142,7 +157,7 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
             out var knnFilter);
         var useKnn = knnFilterSupported
             && string.IsNullOrWhiteSpace(candidateQuery.AdditionalWhereSql)
-            && candidateQuery.IncludeFields is null or { Count: <= 1 };
+            && candidateQuery.IncludeFields is null or { Count: 1 };
 
         string sql;
         string retrievalMode;
@@ -279,7 +294,7 @@ public sealed class SqliteVecSemanticSearch(ISemanticCandidateReranker reranker)
         {
             if (current is SearchLogicalFilter { Operator: SearchLogicalOperator.And } logical)
                 return logical.Filters.All(TryAppend);
-            if (current is not SearchComparisonFilter comparison || comparison.Value is null)
+            if (current is not SearchComparisonFilter comparison || comparison.Value is null or string)
                 return false;
             if (comparison.Operator == SearchComparisonOperator.NotEqual)
                 return false; // NULL != value is true in the portable evaluator but not in SQL three-valued logic.

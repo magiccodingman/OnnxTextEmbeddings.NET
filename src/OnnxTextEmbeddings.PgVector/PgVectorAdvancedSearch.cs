@@ -37,7 +37,7 @@ public sealed class PgVectorAdvancedSearch(
         foreach (var stage in query.Retrievals)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (stage.Weight == 0)
+            if (stage.Weight == 0 || (stage.Fields.Count > 0 && stage.Fields.All(field => field.Weight == 0)))
                 continue;
             var stageCount = query.ResolveCandidateCount(stage);
             var stageFilter = SearchFilter.CombineAnd(query.Filter, stage.Filter);
@@ -46,9 +46,9 @@ public sealed class PgVectorAdvancedSearch(
             {
                 var configured = plan.Semantic ?? throw new InvalidOperationException("The SearchQuery contains a semantic stage but the PgVectorSearchPlan has no Semantic mapping.");
                 resolvedSemanticQuery ??= await embeddingService.EmbedQueryAsync(query.Text, cancellationToken).ConfigureAwait(false);
-                var selectedFields = stage.Fields.Count == 0 ? null : stage.Fields.Where(field => field.Weight > 0).Select(field => field.Name).ToArray();
+                var selectedFields = stage.Fields.Count == 0 ? configured.IncludeFields : stage.Fields.Where(field => field.Weight > 0 && (configured.IncludeFields is null || configured.IncludeFields.Contains(field.Name, StringComparer.Ordinal))).Select(field => field.Name).ToArray();
                 var fieldWeights = stage.Fields.Count == 0
-                    ? null
+                    ? configured.QueryFieldWeights
                     : stage.Fields.Where(field => field.Weight > 0).ToDictionary(field => field.Name, field => field.Weight, StringComparer.Ordinal);
                 var semanticConfig = configured with
                 {

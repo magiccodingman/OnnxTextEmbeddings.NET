@@ -25,6 +25,13 @@ public sealed record ModelRuntimeInfo(
     int? Dimensions,
     int WorkerCount)
 {
+    /// <summary>The semantic identity contract used for newly generated vectors.</summary>
+    public int EmbeddingSpaceIdentityVersion { get; init; }
+    /// <summary>
+    /// Historical directory digest for migration inventory only. Matching this value does not prove
+    /// old vectors used the selected graph or tokenizer and never authorizes relabeling them as v2.
+    /// </summary>
+    public string? LegacyEmbeddingSpaceFingerprint { get; init; }
     public int ModelInstanceCount => WorkerCount;
     public int ThreadsPerModel { get; init; }
     public int ConcurrentRequestsPerModel { get; init; }
@@ -133,19 +140,40 @@ public interface ITextEmbeddingService : IAsyncDisposable
     }
 }
 
-internal sealed class TextEmbeddingService(
-    OnnxTextEmbeddingsOptions options,
-    EmbeddingArtifactManager modelArtifacts,
-    ILogger<TextEmbeddingService> logger) : ITextEmbeddingService
+internal sealed class TextEmbeddingService : ITextEmbeddingService
 {
+    private readonly OnnxTextEmbeddingsOptions options;
+    private readonly EmbeddingArtifactManager modelArtifacts;
+    private readonly ILogger<TextEmbeddingService> logger;
+    private readonly Func<ModelSnapshot, EmbeddingOnnxExecutor, EmbeddingRuntime> createRuntime;
     private readonly SemaphoreSlim _initializationLock = new(1, 1);
+    private readonly object _lifecycleGate = new();
+    private readonly CancellationTokenSource _lifetime = new();
     private volatile EmbeddingServiceStatus _status = new(EmbeddingServiceState.Uninitialized);
-    private ModelSnapshot? _snapshot;
-    private HuggingFaceEmbeddingTokenizer? _tokenizer;
-    private StructuredTextChunker? _chunker;
-    private EmbeddingRuntime? _runtime;
-    private ModelRuntimeInfo? _modelInfo;
-    private bool _disposed;
+    private EmbeddingModelGeneration? _generation;
+    private bool _disposeStarted;
+    private Task? _disposal;
+
+    public TextEmbeddingService(
+        OnnxTextEmbeddingsOptions options,
+        EmbeddingArtifactManager modelArtifacts,
+        ILogger<TextEmbeddingService> logger)
+        : this(options, modelArtifacts, logger, null)
+    {
+    }
+
+    internal TextEmbeddingService(
+        OnnxTextEmbeddingsOptions options,
+        EmbeddingArtifactManager modelArtifacts,
+        ILogger<TextEmbeddingService> logger,
+        Func<ModelSnapshot, EmbeddingOnnxExecutor, EmbeddingRuntime>? createRuntime)
+    {
+        this.options = options;
+        this.modelArtifacts = modelArtifacts;
+        this.logger = logger;
+        this.createRuntime = createRuntime ?? ((snapshot, executor) =>
+            new EmbeddingRuntime(snapshot.ModelPath, executor, options.Inference.ToRuntimeOptions()));
+    }
 
     public EmbeddingServiceStatus Status => _status;
 
@@ -153,14 +181,26 @@ internal sealed class TextEmbeddingService(
     {
         get
         {
-            var info = _modelInfo;
-            var runtime = _runtime;
-            if (info is null || runtime is null)
-                return info;
+            EmbeddingModelGeneration? generation;
+            lock (_lifecycleGate)
+                generation = _generation;
+            if (generation is null)
+                return null;
 
-            var runtimeInfo = runtime.GetRuntimeInfo();
-            return info with
+            var snapshot = generation.Snapshot;
+            var runtimeInfo = generation.Runtime.GetRuntimeInfo();
+            return new ModelRuntimeInfo(
+                snapshot.ModelId,
+                snapshot.SourceRevision,
+                snapshot.EmbeddingSpaceFingerprint,
+                snapshot.ModelMaxTokens,
+                generation.Executor.EmbeddingDimensions,
+                runtimeInfo.ModelInstanceCount)
             {
+                EmbeddingSpaceIdentityVersion = EmbeddingSpaceIdentity.Version,
+                LegacyEmbeddingSpaceFingerprint = snapshot.LegacyEmbeddingSpaceFingerprint,
+                ThreadsPerModel = runtimeInfo.ThreadsPerModel,
+                ConcurrentRequestsPerModel = runtimeInfo.ConcurrentRequestsPerModel,
                 HealthyModelInstanceCount = runtimeInfo.HealthyModelInstanceCount,
                 RecoveringModelInstanceCount = runtimeInfo.RecoveringModelInstanceCount,
                 ActiveRequests = runtimeInfo.ActiveRequests,
@@ -171,144 +211,150 @@ internal sealed class TextEmbeddingService(
 
     public Task WaitUntilReadyAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        if (_status.State == EmbeddingServiceState.Ready)
-            return Task.CompletedTask;
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_lifecycleGate)
+        {
+            ThrowIfDisposed();
+            // A validated current generation remains available while an update is being prepared.
+            if (_generation is not null)
+                return Task.CompletedTask;
+        }
         return InitializeAsync(forceRemoteCheck: false, cancellationToken);
     }
 
     public async Task<bool> UpdateModelAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
         await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
         return await InitializeAsync(forceRemoteCheck: true, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> InitializeAsync(bool forceRemoteCheck, CancellationToken cancellationToken)
     {
-        await _initializationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        using var initialization = CreateLifetimeCancellation(cancellationToken);
+        var token = initialization.Token;
+        await _initializationLock.WaitAsync(token).ConfigureAwait(false);
         ModelCandidate? candidate = null;
         HuggingFaceEmbeddingTokenizer? candidateTokenizer = null;
         EmbeddingRuntime? candidateRuntime = null;
+        ModelArtifacts.ArtifactSnapshotLease? candidateLease = null;
+        EmbeddingModelGeneration? candidateGeneration = null;
         try
         {
-            if (!forceRemoteCheck && _status.State == EmbeddingServiceState.Ready)
-                return false;
-
-            var hadWorkingRuntime = _runtime is not null && _tokenizer is not null && _snapshot is not null;
-            _status = new EmbeddingServiceStatus(EmbeddingServiceState.ResolvingModel);
-            try
+            EmbeddingModelGeneration? previous;
+            lock (_lifecycleGate)
             {
-                candidate = await modelArtifacts.ResolveCandidateAsync(cancellationToken, forceRemoteCheck).ConfigureAwait(false);
-                if (candidate.IsOfflineFallback)
-                    logger.LogWarning("Unable to resolve the configured remote model. Continuing with the known-good cached artifact snapshot.");
-
-                if (hadWorkingRuntime && !candidate.RequiresPromotion &&
-                    _snapshot!.EmbeddingSpaceFingerprint.Equals(candidate.Snapshot.EmbeddingSpaceFingerprint, StringComparison.Ordinal) &&
-                    _snapshot.SourceRevision.Equals(candidate.Snapshot.SourceRevision, StringComparison.Ordinal))
-                {
-                    _status = new EmbeddingServiceStatus(EmbeddingServiceState.Ready);
+                ThrowIfDisposed();
+                previous = _generation;
+                if (!forceRemoteCheck && previous is not null)
                     return false;
-                }
-
-                ValidateTokenLimits(candidate.Snapshot);
-                _status = new EmbeddingServiceStatus(EmbeddingServiceState.Loading);
-
-                candidateTokenizer = new HuggingFaceEmbeddingTokenizer(candidate.Snapshot.TokenizerPath);
-                var candidateExecutor = new EmbeddingOnnxExecutor();
-                candidateRuntime = new EmbeddingRuntime(
-                    candidate.Snapshot.ModelPath,
-                    candidateExecutor,
-                    options.Inference.ToRuntimeOptions());
-                var candidateChunker = new StructuredTextChunker(candidateTokenizer, options);
-
-                // ModelArtifacts.NET intentionally leaves application validation to us. Exercise the actual tokenizer,
-                // ONNX tensor contract, runtime scheduler and pooling path before the candidate is made current.
-                _status = new EmbeddingServiceStatus(EmbeddingServiceState.Validating);
-                var validationInput = candidateTokenizer.EncodeModelInput("validation");
-                _ = await RunInferenceAsync(candidateRuntime, validationInput, cancellationToken).ConfigureAwait(false);
-
-                await modelArtifacts.PromoteAsync(candidate, cancellationToken).ConfigureAwait(false);
-
-                var previousRuntime = _runtime;
-                var previousTokenizer = _tokenizer;
-                _snapshot = candidate.Snapshot;
-                _tokenizer = candidateTokenizer;
-                _chunker = candidateChunker;
-                _runtime = candidateRuntime;
-                candidateTokenizer = null;
-                candidateRuntime = null;
-
-                _modelInfo = new ModelRuntimeInfo(
-                    candidate.Snapshot.ModelId,
-                    candidate.Snapshot.SourceRevision,
-                    candidate.Snapshot.EmbeddingSpaceFingerprint,
-                    candidate.Snapshot.ModelMaxTokens,
-                    candidateExecutor.EmbeddingDimensions,
-                    _runtime.ModelInstanceCount)
-                {
-                    ThreadsPerModel = _runtime.ThreadsPerModel,
-                    ConcurrentRequestsPerModel = _runtime.ConcurrentRequestsPerModel
-                };
-                _status = new EmbeddingServiceStatus(EmbeddingServiceState.Ready);
-
-                if (previousRuntime is not null)
-                {
-                    try { await previousRuntime.DisposeAsync().ConfigureAwait(false); }
-                    catch (Exception ex) { logger.LogWarning(ex, "Unable to cleanly dispose the previous ONNX runtime after a model swap."); }
-                }
-                previousTokenizer?.Dispose();
-
-                try
-                {
-                    await modelArtifacts.CleanupAsync(cancellationToken).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    logger.LogWarning(ex, "The new model is active, but an older cached artifact snapshot could not be deleted. It will be retried on a future cleanup.");
-                }
-
-                logger.LogInformation(
-                    "ONNX text embedding service is ready with model {ModelId} ({Revision}), {ModelInstances} model instance(s), {ThreadsPerModel} threads/model, and {ConcurrentRequestsPerModel} concurrent requests/model.",
-                    candidate.Snapshot.ModelId,
-                    candidate.Snapshot.SourceRevision,
-                    _runtime.ModelInstanceCount,
-                    _runtime.ThreadsPerModel,
-                    _runtime.ConcurrentRequestsPerModel);
-                return candidate.RequiresPromotion || !hadWorkingRuntime;
             }
+
+            SetStatus(new EmbeddingServiceStatus(EmbeddingServiceState.ResolvingModel));
+            candidate = await modelArtifacts.ResolveCandidateAsync(token, forceRemoteCheck).ConfigureAwait(false);
+            if (candidate.IsOfflineFallback)
+                logger.LogWarning("Unable to resolve the configured remote model. Continuing with the known-good cached artifact snapshot.");
+
+            if (previous is not null && !candidate.RequiresPromotion &&
+                previous.Snapshot.EmbeddingSpaceFingerprint.Equals(candidate.Snapshot.EmbeddingSpaceFingerprint, StringComparison.Ordinal) &&
+                previous.Snapshot.SourceRevision.Equals(candidate.Snapshot.SourceRevision, StringComparison.Ordinal))
+            {
+                SetStatus(new EmbeddingServiceStatus(EmbeddingServiceState.Ready));
+                return false;
+            }
+
+            ValidateTokenLimits(candidate.Snapshot);
+            token.ThrowIfCancellationRequested();
+            // Acquire the exact candidate's independent read lease before promotion releases its candidate lease.
+            candidateLease = await modelArtifacts.AcquireSnapshotLeaseAsync(candidate, token).ConfigureAwait(false);
+            SetStatus(new EmbeddingServiceStatus(EmbeddingServiceState.Loading));
+            candidateTokenizer = new HuggingFaceEmbeddingTokenizer(candidate.Snapshot.TokenizerPath);
+            var executor = new EmbeddingOnnxExecutor();
+            candidateRuntime = createRuntime(candidate.Snapshot, executor);
+            candidateGeneration = new EmbeddingModelGeneration(
+                candidate.Snapshot,
+                candidateTokenizer,
+                new StructuredTextChunker(candidateTokenizer, options),
+                candidateRuntime,
+                executor,
+                candidateLease);
+            candidateTokenizer = null;
+            candidateRuntime = null;
+            candidateLease = null;
+
+            SetStatus(new EmbeddingServiceStatus(EmbeddingServiceState.Validating));
+            var validationInput = candidateGeneration.Tokenizer.EncodeModelInput("validation");
+            _ = await RunInferenceAsync(candidateGeneration.Runtime, validationInput, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            await modelArtifacts.PromoteAsync(candidate, token).ConfigureAwait(false);
+
+            EmbeddingModelGeneration activated;
+            lock (_lifecycleGate)
+            {
+                ThrowIfDisposed();
+                token.ThrowIfCancellationRequested();
+                previous = _generation;
+                activated = candidateGeneration;
+                _generation = activated;
+                candidateGeneration = null;
+                _status = new EmbeddingServiceStatus(EmbeddingServiceState.Ready);
+            }
+
+            if (previous is not null)
+            {
+                try { await previous.RetireAsync().ConfigureAwait(false); }
+                catch (Exception ex) { logger.LogWarning(ex, "Unable to cleanly retire the previous embedding generation after a model swap."); }
+            }
+
+            try { await modelArtifacts.CleanupAsync(token).ConfigureAwait(false); }
             catch (Exception ex)
             {
-                if (candidateRuntime is not null)
-                {
-                    try { await candidateRuntime.DisposeAsync().ConfigureAwait(false); }
-                    catch (Exception disposeError) { logger.LogDebug(disposeError, "Unable to dispose a failed candidate ONNX runtime."); }
-                    candidateRuntime = null;
-                }
-                candidateTokenizer?.Dispose();
-                candidateTokenizer = null;
-
-                if (candidate is { RequiresPromotion: true })
-                {
-                    try { await modelArtifacts.DiscardAsync(candidate, CancellationToken.None).ConfigureAwait(false); }
-                    catch (Exception cleanupError) { logger.LogWarning(cleanupError, "Unable to remove a failed model candidate artifact snapshot."); }
-                }
-
-                if (hadWorkingRuntime)
-                {
-                    _status = new EmbeddingServiceStatus(
-                        EmbeddingServiceState.Ready,
-                        $"Model update failed; continuing to use the existing runtime. {ex.Message}",
-                        ex);
-                    logger.LogWarning(ex, "Model update failed. The existing embedding runtime remains active.");
-                }
-                else
-                    _status = new EmbeddingServiceStatus(EmbeddingServiceState.Faulted, ex.Message, ex);
-                throw;
+                logger.LogWarning(ex, "The new model is active, but an older cached artifact snapshot could not be deleted. It will be retried on a future cleanup.");
             }
+
+            logger.LogInformation(
+                "ONNX text embedding service is ready with model {ModelId} ({Revision}), {ModelInstances} model instance(s), {ThreadsPerModel} threads/model, and {ConcurrentRequestsPerModel} concurrent requests/model.",
+                activated.Snapshot.ModelId,
+                activated.Snapshot.SourceRevision,
+                activated.Runtime.ModelInstanceCount,
+                activated.Runtime.ThreadsPerModel,
+                activated.Runtime.ConcurrentRequestsPerModel);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (candidateGeneration is not null)
+            {
+                try { await candidateGeneration.RetireAsync().ConfigureAwait(false); }
+                catch (Exception cleanupError) { logger.LogDebug(cleanupError, "Unable to dispose a failed embedding generation."); }
+            }
+            if (candidateRuntime is not null)
+            {
+                try { await candidateRuntime.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception cleanupError) { logger.LogDebug(cleanupError, "Unable to dispose a failed candidate ONNX runtime."); }
+            }
+            try { candidateTokenizer?.Dispose(); }
+            finally { candidateLease?.Dispose(); }
+
+            if (candidate is { RequiresPromotion: true })
+            {
+                try { await modelArtifacts.DiscardAsync(candidate, CancellationToken.None).ConfigureAwait(false); }
+                catch (Exception cleanupError) { logger.LogWarning(cleanupError, "Unable to remove a failed model candidate artifact snapshot."); }
+            }
+
+            lock (_lifecycleGate)
+            {
+                if (!_disposeStarted)
+                {
+                    _status = _generation is not null
+                        ? new EmbeddingServiceStatus(EmbeddingServiceState.Ready, $"Model update failed; continuing to use the existing runtime. {ex.Message}", ex)
+                        : new EmbeddingServiceStatus(EmbeddingServiceState.Faulted, ex.Message, ex);
+                }
+            }
+            throw;
         }
         finally
         {
+            candidate?.Dispose();
             _initializationLock.Release();
         }
     }
@@ -316,8 +362,11 @@ internal sealed class TextEmbeddingService(
     public async Task<int> CountTokensAsync(string text, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
-        await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
-        return _tokenizer!.CountSourceTokens(text);
+        using var operation = await AcquireOperationAsync(cancellationToken).ConfigureAwait(false);
+        operation.Token.ThrowIfCancellationRequested();
+        var count = operation.Generation.Tokenizer.CountSourceTokens(text);
+        operation.Token.ThrowIfCancellationRequested();
+        return count;
     }
 
     public Task<QueryTokenCount> CountQueryTokensAsync(string query, CancellationToken cancellationToken = default) =>
@@ -330,37 +379,25 @@ internal sealed class TextEmbeddingService(
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(requestOptions);
-        await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
-        var queryMaxTokens = ResolveQueryMaxTokens(requestOptions);
-        return CreateQueryTokenCount(query, queryMaxTokens, out _);
+        using var operation = await AcquireOperationAsync(cancellationToken).ConfigureAwait(false);
+        var count = CreateQueryTokenCount(operation.Generation, query, ResolveQueryMaxTokens(requestOptions), out _);
+        operation.Token.ThrowIfCancellationRequested();
+        return count;
     }
 
-    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(
-        string text,
-        CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(string text, CancellationToken cancellationToken = default) =>
         EmbedAsync(text, new EmbeddingRequestOptions(), cancellationToken);
 
-    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(
-        string text,
-        EmbeddingVectorFormat format,
-        CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(string text, EmbeddingVectorFormat format, CancellationToken cancellationToken = default) =>
         EmbedAsync(text, new EmbeddingRequestOptions { VectorFormat = format }, cancellationToken);
 
-    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(
-        string text,
-        EmbeddingRequestOptions requestOptions,
-        CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<TextEmbedding>> EmbedDocumentAsync(string text, EmbeddingRequestOptions requestOptions, CancellationToken cancellationToken = default) =>
         EmbedAsync(text, requestOptions, cancellationToken);
 
-    public Task<IReadOnlyList<TextEmbedding>> EmbedAsync(
-        string text,
-        CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<TextEmbedding>> EmbedAsync(string text, CancellationToken cancellationToken = default) =>
         EmbedAsync(text, new EmbeddingRequestOptions(), cancellationToken);
 
-    public Task<IReadOnlyList<TextEmbedding>> EmbedAsync(
-        string text,
-        EmbeddingVectorFormat format,
-        CancellationToken cancellationToken = default) =>
+    public Task<IReadOnlyList<TextEmbedding>> EmbedAsync(string text, EmbeddingVectorFormat format, CancellationToken cancellationToken = default) =>
         EmbedAsync(text, new EmbeddingRequestOptions { VectorFormat = format }, cancellationToken);
 
     public async Task<IReadOnlyList<TextEmbedding>> EmbedAsync(
@@ -370,60 +407,63 @@ internal sealed class TextEmbeddingService(
     {
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(requestOptions);
-        await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
+        using var operation = await AcquireOperationAsync(cancellationToken).ConfigureAwait(false);
         if (text.Length == 0) return Array.Empty<TextEmbedding>();
 
-        var maxTokens = ResolveDocumentMaxTokens(requestOptions);
+        var generation = operation.Generation;
+        var maxTokens = ResolveDocumentMaxTokens(generation.Snapshot, requestOptions);
         var format = requestOptions.VectorFormat ?? options.Vectors.DocumentFormat;
-        var snapshot = _snapshot!;
-        var chunks = _chunker!.Chunk(text, maxTokens);
-        var tasks = chunks.Select(chunk => RunInferenceAsync(_runtime!, chunk.ModelInput, cancellationToken)).ToArray();
-        var vectors = await Task.WhenAll(tasks).ConfigureAwait(false);
-        var identity = CreateIdentity(snapshot);
+        var chunks = generation.Chunker.Chunk(text, maxTokens, operation.Token);
+        var identity = CreateIdentity(generation.Snapshot);
         var result = new TextEmbedding[chunks.Count];
 
-        for (var i = 0; i < chunks.Count; i++)
-        {
-            var chunk = chunks[i];
-            result[i] = new TextEmbedding
+        // A bounded runtime channel does not bound tasks waiting to write to that channel.
+        // Keep at most one document worker per inference slot, rather than one task per chunk.
+        await Parallel.ForEachAsync(
+            Enumerable.Range(0, chunks.Count),
+            new ParallelOptions
             {
-                Vector = EmbeddingVector.FromFloat32(vectors[i], format),
-                Identity = identity,
-                Source = new EmbeddingSource
+                MaxDegreeOfParallelism = generation.Runtime.TotalConcurrentRequests,
+                CancellationToken = operation.Token
+            },
+            async (index, token) =>
+            {
+                var chunk = chunks[index];
+                var values = await RunInferenceAsync(generation.Runtime, chunk.ModelInput, token).ConfigureAwait(false);
+                result[index] = new TextEmbedding
                 {
-                    DocumentTokenCount = chunk.DocumentTokenCount,
-                    CharacterRange = chunk.CharacterRange,
-                    TokenRange = chunk.TokenRange,
-                    TokenCount = chunk.SourceTokenCount,
-                    TokenCapacity = chunk.SourceTokenCapacity
-                },
-                Chunk = new EmbeddingChunkInfo
-                {
-                    Index = i,
-                    Count = chunks.Count,
-                    BoundaryKind = chunk.BoundaryKind,
-                    HeadingPath = chunk.HeadingPath,
-                    ContextTokenCount = chunk.ContextTokenCount,
-                    ModelPrefixTokenCount = 0,
-                    SpecialTokenCount = chunk.SpecialTokenCount,
-                    InputTokenCount = chunk.ModelInput.TokenCount
-                },
-                Text = options.Chunking.IncludeChunkText ? chunk.SourceText : null,
-                Context = chunk.Context
-            };
-        }
+                    Vector = EmbeddingVector.FromFloat32(values, format),
+                    Identity = identity,
+                    Source = new EmbeddingSource
+                    {
+                        DocumentTokenCount = chunk.DocumentTokenCount,
+                        CharacterRange = chunk.CharacterRange,
+                        TokenRange = chunk.TokenRange,
+                        TokenCount = chunk.SourceTokenCount,
+                        TokenCapacity = chunk.SourceTokenCapacity
+                    },
+                    Chunk = new EmbeddingChunkInfo
+                    {
+                        Index = index,
+                        Count = chunks.Count,
+                        BoundaryKind = chunk.BoundaryKind,
+                        HeadingPath = chunk.HeadingPath,
+                        ContextTokenCount = chunk.ContextTokenCount,
+                        ModelPrefixTokenCount = 0,
+                        SpecialTokenCount = chunk.SpecialTokenCount,
+                        InputTokenCount = chunk.ModelInput.TokenCount
+                    },
+                    Text = options.Chunking.IncludeChunkText ? chunk.SourceText : null,
+                    Context = chunk.Context
+                };
+            }).ConfigureAwait(false);
         return result;
     }
 
-    public Task<QueryEmbedding> EmbedQueryAsync(
-        string query,
-        CancellationToken cancellationToken = default) =>
+    public Task<QueryEmbedding> EmbedQueryAsync(string query, CancellationToken cancellationToken = default) =>
         EmbedQueryAsync(query, new QueryEmbeddingRequestOptions(), cancellationToken);
 
-    public Task<QueryEmbedding> EmbedQueryAsync(
-        string query,
-        EmbeddingVectorFormat format,
-        CancellationToken cancellationToken = default) =>
+    public Task<QueryEmbedding> EmbedQueryAsync(string query, EmbeddingVectorFormat format, CancellationToken cancellationToken = default) =>
         EmbedQueryAsync(query, new QueryEmbeddingRequestOptions { VectorFormat = format }, cancellationToken);
 
     public async Task<QueryEmbedding> EmbedQueryAsync(
@@ -433,47 +473,64 @@ internal sealed class TextEmbeddingService(
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(query);
         ArgumentNullException.ThrowIfNull(requestOptions);
-        await WaitUntilReadyAsync(cancellationToken).ConfigureAwait(false);
-        var queryMaxTokens = ResolveQueryMaxTokens(requestOptions);
-        var count = CreateQueryTokenCount(query, queryMaxTokens, out var input);
+        using var operation = await AcquireOperationAsync(cancellationToken).ConfigureAwait(false);
+        var generation = operation.Generation;
+        var count = CreateQueryTokenCount(generation, query, ResolveQueryMaxTokens(requestOptions), out var input);
         if (!count.Fits)
             throw new QueryTokenLimitExceededException(count.SourceTokenCount, count.InputTokenCount, count.QueryMaxTokens, count.ModelMaxTokens);
 
-        var values = await RunInferenceAsync(_runtime!, input, cancellationToken).ConfigureAwait(false);
+        var values = await RunInferenceAsync(generation.Runtime, input, operation.Token).ConfigureAwait(false);
         return new QueryEmbedding
         {
             Vector = EmbeddingVector.FromFloat32(values, requestOptions.VectorFormat ?? options.Vectors.QueryFormat),
-            Identity = CreateIdentity(_snapshot!),
+            Identity = CreateIdentity(generation.Snapshot),
             SourceTokenCount = count.SourceTokenCount,
             InputTokenCount = count.InputTokenCount
         };
     }
 
-    private static async Task<float[]> RunInferenceAsync(
-        EmbeddingRuntime runtime,
-        TokenizedModelInput input,
-        CancellationToken cancellationToken)
+    private async Task<Operation> AcquireOperationAsync(CancellationToken cancellationToken)
     {
+        var lifetime = CreateLifetimeCancellation(cancellationToken);
         try
         {
-            return await runtime.RunAsync(input, cancellationToken).ConfigureAwait(false);
+            await WaitUntilReadyAsync(lifetime.Token).ConfigureAwait(false);
+            lock (_lifecycleGate)
+            {
+                ThrowIfDisposed();
+                lifetime.Token.ThrowIfCancellationRequested();
+                return new Operation(_generation!.Acquire(), lifetime);
+            }
         }
-        catch (OnnxModelExecutionException ex)
+        catch
         {
-            throw new InferenceException(ex.Message, ex);
-        }
-        catch (OnnxRuntimeException ex)
-        {
-            throw new InferenceException("ONNX embedding inference failed.", ex);
+            lifetime.Dispose();
+            throw;
         }
     }
 
-    private int ResolveDocumentMaxTokens(EmbeddingRequestOptions requestOptions)
+    private CancellationTokenSource CreateLifetimeCancellation(CancellationToken caller)
+    {
+        lock (_lifecycleGate)
+        {
+            ThrowIfDisposed();
+            return CancellationTokenSource.CreateLinkedTokenSource(caller, _lifetime.Token);
+        }
+    }
+
+    private static async Task<float[]> RunInferenceAsync(EmbeddingRuntime runtime, TokenizedModelInput input, CancellationToken cancellationToken)
+    {
+        try { return await runtime.RunAsync(input, cancellationToken).ConfigureAwait(false); }
+        catch (OnnxModelExecutionException ex) { throw new InferenceException(ex.Message, ex); }
+        catch (OnnxRuntimeException ex) { throw new InferenceException("ONNX embedding inference failed.", ex); }
+    }
+
+    private int ResolveDocumentMaxTokens(ModelSnapshot snapshot, EmbeddingRequestOptions requestOptions)
     {
         var maxTokens = requestOptions.MaxTokens ?? options.DocumentChunkMaxTokens;
         if (maxTokens <= 0)
             throw new ArgumentOutOfRangeException(nameof(requestOptions), "MaxTokens must be greater than zero.");
-        if (_snapshot!.ModelMaxTokens is { } hardLimit && maxTokens > hardLimit)
+        if (snapshot.ModelMaxTokens is { } hardLimit && maxTokens > hardLimit)
             throw new ArgumentOutOfRangeException(nameof(requestOptions), $"MaxTokens ({maxTokens}) exceeds the model maximum ({hardLimit}).");
         return maxTokens;
     }
@@ -486,11 +543,11 @@ internal sealed class TextEmbeddingService(
         return maxTokens;
     }
 
-    private QueryTokenCount CreateQueryTokenCount(string query, int queryMaxTokens, out TokenizedModelInput input)
+    private static QueryTokenCount CreateQueryTokenCount(EmbeddingModelGeneration generation, string query, int queryMaxTokens, out TokenizedModelInput input)
     {
-        var sourceTokens = _tokenizer!.CountSourceTokens(query);
-        input = _tokenizer.EncodeModelInput(query);
-        return new QueryTokenCount(sourceTokens, input.TokenCount, queryMaxTokens, _snapshot!.ModelMaxTokens);
+        var sourceTokens = generation.Tokenizer.CountSourceTokens(query);
+        input = generation.Tokenizer.EncodeModelInput(query);
+        return new QueryTokenCount(sourceTokens, input.TokenCount, queryMaxTokens, generation.Snapshot.ModelMaxTokens);
     }
 
     private static EmbeddingIdentity CreateIdentity(ModelSnapshot snapshot) => new()
@@ -520,19 +577,78 @@ internal sealed class TextEmbeddingService(
         instance.RecoveryAttempts,
         instance.LastFailure);
 
-    private void ThrowIfDisposed()
+    private void SetStatus(EmbeddingServiceStatus status)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(TextEmbeddingService));
+        lock (_lifecycleGate)
+        {
+            if (!_disposeStarted)
+                _status = status;
+        }
     }
 
-    public async ValueTask DisposeAsync()
+    // Called while holding _lifecycleGate, so no new operation can race disposal admission.
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposeStarted, this);
+
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _status = new EmbeddingServiceStatus(EmbeddingServiceState.Disposed);
-        if (_runtime is not null)
-            await _runtime.DisposeAsync().ConfigureAwait(false);
-        _tokenizer?.Dispose();
-        _initializationLock.Dispose();
+        TaskCompletionSource completion;
+        lock (_lifecycleGate)
+        {
+            if (_disposal is not null)
+                return new ValueTask(_disposal);
+            _disposeStarted = true;
+            _status = new EmbeddingServiceStatus(EmbeddingServiceState.Disposed);
+            completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposal = completion.Task;
+        }
+        _ = CompleteDisposalAsync(completion);
+        return new ValueTask(completion.Task);
+    }
+
+    private async Task CompleteDisposalAsync(TaskCompletionSource completion)
+    {
+        Exception? failure = null;
+        try { await _lifetime.CancelAsync().ConfigureAwait(false); }
+        catch (Exception ex) { failure = ex; }
+
+        try
+        {
+            // Join candidate preparation/publication and any preceding generation's retirement.
+            await _initializationLock.WaitAsync().ConfigureAwait(false);
+            EmbeddingModelGeneration? generation;
+            try
+            {
+                lock (_lifecycleGate)
+                {
+                    generation = _generation;
+                    _generation = null;
+                }
+            }
+            finally { _initializationLock.Release(); }
+
+            if (generation is not null)
+                await generation.RetireAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) { failure ??= ex; }
+        finally
+        {
+            _lifetime.Dispose();
+            // No WaitHandle is created for this managed semaphore. Leave it to GC so a canceled
+            // initializer that was already waiting can finish unwinding without a Dispose race.
+        }
+
+        if (failure is null) completion.TrySetResult();
+        else completion.TrySetException(failure);
+    }
+
+    private sealed class Operation(EmbeddingModelGeneration.Lease lease, CancellationTokenSource lifetime) : IDisposable
+    {
+        public EmbeddingModelGeneration Generation => lease.Generation;
+        public CancellationToken Token => lifetime.Token;
+        public void Dispose()
+        {
+            lifetime.Dispose();
+            lease.Dispose();
+        }
     }
 }

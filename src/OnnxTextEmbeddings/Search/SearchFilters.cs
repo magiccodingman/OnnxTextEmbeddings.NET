@@ -149,9 +149,9 @@ public static class SearchFilterEvaluator
             return false;
         return filter.Operator switch
         {
-            SearchStringOperator.Contains => text.Contains(filter.Value, StringComparison.OrdinalIgnoreCase),
-            SearchStringOperator.StartsWith => text.StartsWith(filter.Value, StringComparison.OrdinalIgnoreCase),
-            SearchStringOperator.EndsWith => text.EndsWith(filter.Value, StringComparison.OrdinalIgnoreCase),
+            SearchStringOperator.Contains => text.Contains(filter.Value, StringComparison.Ordinal),
+            SearchStringOperator.StartsWith => text.StartsWith(filter.Value, StringComparison.Ordinal),
+            SearchStringOperator.EndsWith => text.EndsWith(filter.Value, StringComparison.Ordinal),
             _ => throw new ArgumentOutOfRangeException(nameof(filter.Operator))
         };
     }
@@ -159,148 +159,176 @@ public static class SearchFilterEvaluator
     private static bool Equal(object? left, object? right)
     {
         if (left is string leftText && right is string rightText)
-            return string.Equals(leftText, rightText, StringComparison.OrdinalIgnoreCase);
+            return string.Equals(leftText, rightText, StringComparison.Ordinal);
+        if (left is not null && right is not null && IsNumber(left) && IsNumber(right))
+            return CompareNumbers(left, right) == 0;
         return Equals(left, right);
     }
 
     private static int CompareValues(object left, object right)
     {
-        if (left is string leftText && right is string rightText)
-            return string.Compare(leftText, rightText, StringComparison.OrdinalIgnoreCase);
-
-        if (left.GetType() != right.GetType() && left is IConvertible && right is IConvertible)
-        {
-            try { right = Convert.ChangeType(right, left.GetType(), CultureInfo.InvariantCulture)!; }
-            catch (Exception ex) when (ex is InvalidCastException or FormatException or OverflowException) { }
-        }
-
-        if (left is IComparable comparable)
+        if (left is string || right is string)
+            throw new NotSupportedException("Portable filters do not define culture-independent string ordering. Use a provider-specific predicate for string ranges.");
+        if (IsNumber(left) && IsNumber(right))
+            return CompareNumbers(left, right);
+        if (left.GetType() == right.GetType() && left is IComparable comparable)
             return comparable.CompareTo(right);
-        throw new ArgumentException($"Search filter value type '{left.GetType().Name}' is not comparable.");
+        throw new ArgumentException($"Search filter values '{left.GetType().Name}' and '{right.GetType().Name}' are not compatible.");
+    }
+
+    private static bool IsNumber(object value) => value is byte or sbyte or short or ushort or int or uint or long or ulong or decimal or float or double;
+
+    private static int CompareNumbers(object left, object right)
+    {
+        // Integral/decimal values compare without narrowing to the CLR type on one side. Floating values retain
+        // floating semantics; mapped database columns must use the corresponding numeric kind/precision.
+        if (left is float or double || right is float or double)
+        {
+            var a = Convert.ToDouble(left, CultureInfo.InvariantCulture);
+            var b = Convert.ToDouble(right, CultureInfo.InvariantCulture);
+            if (!double.IsFinite(a) || !double.IsFinite(b))
+                throw new ArgumentException("Portable numeric filter values must be finite.");
+            return a.CompareTo(b);
+        }
+        return Convert.ToDecimal(left, CultureInfo.InvariantCulture).CompareTo(Convert.ToDecimal(right, CultureInfo.InvariantCulture));
     }
 }
 
 public sealed record SearchFilterSqlParameter(string Name, object? Value);
 public sealed record CompiledSearchFilter(string Sql, IReadOnlyList<SearchFilterSqlParameter> Parameters);
 
+/// <summary>SQL syntax needed to preserve portable literal-text semantics.</summary>
+public enum SearchFilterSqlDialect
+{
+    /// <summary>Only numeric/null predicates. Text requires an explicit supported dialect.</summary>
+    Unspecified = 0,
+    Sqlite = 1,
+    PostgreSql = 2,
+    SqlServer = 3
+}
+
 /// <summary>
-/// Database-neutral SQL predicate compiler. Providers supply the logical-field-to-quoted-column mapping; values are
-/// always emitted as parameters. Atomic predicates are emitted as two-valued expressions so SQL NULL semantics match
-/// the in-memory evaluator even when predicates are nested inside NOT. SQL-dialect-specific predicates can be layered
-/// through each provider's existing native escape hatch.
+/// Parameterized predicate compiler. Text equality and literal substring operations are ordinal and case-sensitive;
+/// providers explicitly select binary comparisons instead of inheriting database collation or LIKE wildcard rules.
+/// Atomic predicates are two-valued, including under NOT. Map each logical field to the same data type in memory and
+/// the database. String ordering and culture-aware matching belong in a provider-specific predicate.
 /// </summary>
 public static class SearchFilterSqlCompiler
 {
-    public static CompiledSearchFilter Compile(SearchFilter? filter, Func<string, string> resolveField)
+    public static CompiledSearchFilter Compile(SearchFilter? filter, Func<string, string> resolveField) =>
+        Compile(filter, resolveField, SearchFilterSqlDialect.Unspecified);
+
+    public static CompiledSearchFilter Compile(SearchFilter? filter, Func<string, string> resolveField, SearchFilterSqlDialect dialect)
     {
         ArgumentNullException.ThrowIfNull(resolveField);
+        if (!Enum.IsDefined(dialect)) throw new ArgumentOutOfRangeException(nameof(dialect));
         if (filter is null)
             return new CompiledSearchFilter(string.Empty, Array.Empty<SearchFilterSqlParameter>());
-
         var parameters = new List<SearchFilterSqlParameter>();
-        var sql = CompileCore(filter, resolveField, parameters);
-        return new CompiledSearchFilter(sql, parameters);
+        return new CompiledSearchFilter(CompileCore(filter, resolveField, parameters, dialect), parameters);
     }
 
-    private static string CompileCore(
-        SearchFilter filter,
-        Func<string, string> resolveField,
-        List<SearchFilterSqlParameter> parameters) => filter switch
+    private static string CompileCore(SearchFilter filter, Func<string, string> resolveField,
+        List<SearchFilterSqlParameter> parameters, SearchFilterSqlDialect dialect) => filter switch
     {
-        SearchComparisonFilter comparison => CompileComparison(comparison, resolveField, parameters),
-        SearchSetFilter set => CompileSet(set, resolveField, parameters),
+        SearchComparisonFilter comparison => CompileComparison(comparison, resolveField, parameters, dialect),
+        SearchSetFilter set => CompileSet(set, resolveField, parameters, dialect),
         SearchNullFilter nullFilter => $"{resolveField(nullFilter.Field)} IS {(nullFilter.Operator == SearchNullOperator.IsNull ? "NULL" : "NOT NULL")}",
-        SearchStringFilter text => CompileString(text, resolveField, parameters),
-        SearchLogicalFilter logical => "(" + string.Join(
-            logical.Operator == SearchLogicalOperator.And ? " AND " : " OR ",
-            logical.Filters.Select(item => CompileCore(item, resolveField, parameters))) + ")",
-        SearchNotFilter not => $"NOT ({CompileCore(not.Inner, resolveField, parameters)})",
+        SearchStringFilter text => CompileString(text, resolveField, parameters, dialect),
+        SearchLogicalFilter logical => "(" + string.Join(logical.Operator == SearchLogicalOperator.And ? " AND " : " OR ",
+            logical.Filters.Select(item => CompileCore(item, resolveField, parameters, dialect))) + ")",
+        SearchNotFilter not => $"NOT ({CompileCore(not.Inner, resolveField, parameters, dialect)})",
         _ => throw new NotSupportedException($"Unsupported search filter type '{filter.GetType().Name}'.")
     };
 
-    private static string CompileComparison(
-        SearchComparisonFilter filter,
-        Func<string, string> resolveField,
-        List<SearchFilterSqlParameter> parameters)
+    private static string CompileComparison(SearchComparisonFilter filter, Func<string, string> resolveField,
+        List<SearchFilterSqlParameter> parameters, SearchFilterSqlDialect dialect)
     {
         var field = resolveField(filter.Field);
         if (filter.Value is null)
-        {
             return filter.Operator switch
             {
                 SearchComparisonOperator.Equal => $"{field} IS NULL",
                 SearchComparisonOperator.NotEqual => $"{field} IS NOT NULL",
                 _ => "1 = 0"
             };
+        var parameter = "@" + Add(parameters, filter.Value);
+        if (filter.Value is string)
+        {
+            if (filter.Operator is not (SearchComparisonOperator.Equal or SearchComparisonOperator.NotEqual))
+                throw new NotSupportedException("Portable filters do not define string ordering. Use a provider-specific predicate for string ranges.");
+            var equality = TextEquals(TextExpression(field, dialect), parameter, dialect);
+            return filter.Operator == SearchComparisonOperator.Equal
+                ? $"({field} IS NOT NULL AND {equality})"
+                : $"({field} IS NULL OR NOT ({equality}))";
         }
-
-        var parameter = Add(parameters, filter.Value);
         return filter.Operator switch
         {
-            SearchComparisonOperator.Equal => $"({field} IS NOT NULL AND {field} = @{parameter})",
-            SearchComparisonOperator.NotEqual => $"({field} IS NULL OR {field} <> @{parameter})",
-            SearchComparisonOperator.GreaterThan => $"({field} IS NOT NULL AND {field} > @{parameter})",
-            SearchComparisonOperator.GreaterThanOrEqual => $"({field} IS NOT NULL AND {field} >= @{parameter})",
-            SearchComparisonOperator.LessThan => $"({field} IS NOT NULL AND {field} < @{parameter})",
-            SearchComparisonOperator.LessThanOrEqual => $"({field} IS NOT NULL AND {field} <= @{parameter})",
+            SearchComparisonOperator.Equal => $"({field} IS NOT NULL AND {field} = {parameter})",
+            SearchComparisonOperator.NotEqual => $"({field} IS NULL OR {field} <> {parameter})",
+            SearchComparisonOperator.GreaterThan => $"({field} IS NOT NULL AND {field} > {parameter})",
+            SearchComparisonOperator.GreaterThanOrEqual => $"({field} IS NOT NULL AND {field} >= {parameter})",
+            SearchComparisonOperator.LessThan => $"({field} IS NOT NULL AND {field} < {parameter})",
+            SearchComparisonOperator.LessThanOrEqual => $"({field} IS NOT NULL AND {field} <= {parameter})",
             _ => throw new ArgumentOutOfRangeException(nameof(filter.Operator))
         };
     }
 
-    private static string CompileSet(
-        SearchSetFilter filter,
-        Func<string, string> resolveField,
-        List<SearchFilterSqlParameter> parameters)
+    private static string CompileSet(SearchSetFilter filter, Func<string, string> resolveField,
+        List<SearchFilterSqlParameter> parameters, SearchFilterSqlDialect dialect)
     {
-        var field = resolveField(filter.Field);
-        var nonNull = filter.Values.Where(value => value is not null).ToArray();
-        var hasNull = nonNull.Length != filter.Values.Count;
-        if (nonNull.Length == 0)
-        {
-            if (!hasNull)
-                return filter.Operator == SearchSetOperator.In ? "1 = 0" : "1 = 1";
-            return filter.Operator == SearchSetOperator.In ? $"{field} IS NULL" : $"{field} IS NOT NULL";
-        }
-
-        var placeholders = nonNull.Select(value => "@" + Add(parameters, value)).ToArray();
-        var set = $"({string.Join(", ", placeholders)})";
-        if (filter.Operator == SearchSetOperator.In)
-            return hasNull
-                ? $"({field} IS NULL OR ({field} IS NOT NULL AND {field} IN {set}))"
-                : $"({field} IS NOT NULL AND {field} IN {set})";
-
-        return hasNull
-            ? $"({field} IS NOT NULL AND {field} NOT IN {set})"
-            : $"({field} IS NULL OR {field} NOT IN {set})";
+        ArgumentNullException.ThrowIfNull(filter.Values);
+        if (filter.Values.Count == 0)
+            return filter.Operator == SearchSetOperator.In ? "1 = 0" : "1 = 1";
+        var matches = filter.Values.Select(value => CompileComparison(
+            new SearchComparisonFilter(filter.Field, SearchComparisonOperator.Equal, value), resolveField, parameters, dialect));
+        var sql = "(" + string.Join(" OR ", matches) + ")";
+        return filter.Operator == SearchSetOperator.In ? sql : $"NOT {sql}";
     }
 
-    private static string CompileString(
-        SearchStringFilter filter,
-        Func<string, string> resolveField,
-        List<SearchFilterSqlParameter> parameters)
+    private static string CompileString(SearchStringFilter filter, Func<string, string> resolveField,
+        List<SearchFilterSqlParameter> parameters, SearchFilterSqlDialect dialect)
     {
         var field = resolveField(filter.Field);
-        var escaped = EscapeLike(filter.Value);
-        var value = filter.Operator switch
+        var text = TextExpression(field, dialect);
+        var parameter = "@" + Add(parameters, filter.Value);
+        if (filter.Value.Length == 0) return $"{field} IS NOT NULL";
+        var predicate = (dialect, filter.Operator) switch
         {
-            SearchStringOperator.Contains => $"%{escaped}%",
-            SearchStringOperator.StartsWith => $"{escaped}%",
-            SearchStringOperator.EndsWith => $"%{escaped}",
+            (SearchFilterSqlDialect.Sqlite, SearchStringOperator.Contains) => $"instr({text}, {parameter}) > 0",
+            (SearchFilterSqlDialect.Sqlite, SearchStringOperator.StartsWith) => TextEquals($"substr({text}, 1, length({parameter})) COLLATE BINARY", parameter, dialect),
+            (SearchFilterSqlDialect.Sqlite, SearchStringOperator.EndsWith) => TextEquals($"substr({text}, -length({parameter})) COLLATE BINARY", parameter, dialect),
+            (SearchFilterSqlDialect.PostgreSql, SearchStringOperator.Contains) => $"strpos({text}, {parameter}) > 0",
+            (SearchFilterSqlDialect.PostgreSql, SearchStringOperator.StartsWith) => TextEquals($"left({text}, char_length({parameter})) COLLATE \"C\"", parameter, dialect),
+            (SearchFilterSqlDialect.PostgreSql, SearchStringOperator.EndsWith) => TextEquals($"right({text}, char_length({parameter})) COLLATE \"C\"", parameter, dialect),
+            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.Contains) => $"CHARINDEX(CONVERT(nvarchar(max), {parameter}) COLLATE Latin1_General_100_BIN2, {text}) > 0",
+            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.StartsWith) => TextEquals($"LEFT({text}, LEN(CONVERT(nvarchar(max), {parameter}) + N'#') - 1)", parameter, dialect),
+            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.EndsWith) => TextEquals($"RIGHT({text}, LEN(CONVERT(nvarchar(max), {parameter}) + N'#') - 1)", parameter, dialect),
             _ => throw new ArgumentOutOfRangeException(nameof(filter.Operator))
         };
-        var parameter = Add(parameters, value);
-        return $"({field} IS NOT NULL AND {field} LIKE @{parameter} ESCAPE '\\')";
+        return $"({field} IS NOT NULL AND {predicate})";
     }
+
+    private static string TextExpression(string field, SearchFilterSqlDialect dialect) => dialect switch
+    {
+        SearchFilterSqlDialect.Sqlite => $"CAST({field} AS TEXT) COLLATE BINARY",
+        SearchFilterSqlDialect.PostgreSql => $"CAST({field} AS text) COLLATE \"C\"",
+        SearchFilterSqlDialect.SqlServer => $"CONVERT(nvarchar(max), {field}) COLLATE Latin1_General_100_BIN2",
+        _ => throw new NotSupportedException("Compiling a portable text filter requires an explicit SQL dialect.")
+    };
+
+    private static string TextEquals(string text, string parameter, SearchFilterSqlDialect dialect) => dialect == SearchFilterSqlDialect.SqlServer
+        ? $"({text} = CONVERT(nvarchar(max), {parameter}) COLLATE Latin1_General_100_BIN2 AND DATALENGTH({text}) = DATALENGTH(CONVERT(nvarchar(max), {parameter})))"
+        : $"{text} = {parameter}";
 
     private static string Add(List<SearchFilterSqlParameter> parameters, object? value)
     {
+        if (value is float f && !float.IsFinite(f) || value is double d && !double.IsFinite(d))
+            throw new ArgumentException("Portable numeric filter values must be finite.");
+        if (value is string text && text.Contains('\0'))
+            throw new ArgumentException("Portable text filter values cannot contain NUL.");
         var name = $"ote_filter_{parameters.Count}";
         parameters.Add(new SearchFilterSqlParameter(name, value));
         return name;
     }
-
-    private static string EscapeLike(string value) => value
-        .Replace("\\", "\\\\", StringComparison.Ordinal)
-        .Replace("%", "\\%", StringComparison.Ordinal)
-        .Replace("_", "\\_", StringComparison.Ordinal);
 }

@@ -11,6 +11,8 @@ var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
 dataSourceBuilder.UseVector();
 await using var dataSource = dataSourceBuilder.Build();
 await using var connection = await dataSource.OpenConnectionAsync();
+var filterCases = await OnnxTextEmbeddings.Testing.PortableFilterConformance.VerifyAsync(connection, SearchFilterSqlDialect.PostgreSql);
+Console.WriteLine($"PASS {filterCases} portable filter conformance cases (PostgreSql).");
 
 await using (var command = new NpgsqlCommand("CREATE EXTENSION IF NOT EXISTS vector", connection))
     await command.ExecuteNonQueryAsync();

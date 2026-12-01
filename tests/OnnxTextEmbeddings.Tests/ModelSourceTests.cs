@@ -31,7 +31,8 @@ public sealed class ModelSourceTests
             Assert.Equal(1024, candidate.Snapshot.ModelMaxTokens);
             Assert.Equal(Path.Combine(temp, "model.onnx"), candidate.Snapshot.ModelPath);
             Assert.Equal(Path.Combine(temp, "tokenizer.json"), candidate.Snapshot.TokenizerPath);
-            Assert.Equal(await ComputeLegacyFingerprintAsync(temp), candidate.Snapshot.EmbeddingSpaceFingerprint);
+            Assert.Equal(await ComputeLegacyFingerprintAsync(temp), candidate.Snapshot.LegacyEmbeddingSpaceFingerprint);
+            Assert.StartsWith(EmbeddingSpaceIdentity.Prefix, candidate.Snapshot.EmbeddingSpaceFingerprint, StringComparison.Ordinal);
         }
         finally
         {

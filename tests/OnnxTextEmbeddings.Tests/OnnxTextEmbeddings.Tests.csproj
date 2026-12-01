@@ -6,11 +6,16 @@
   <ItemGroup>
     <ProjectReference Include="../../src/OnnxTextEmbeddings/OnnxTextEmbeddings.csproj" />
     <ProjectReference Include="../../src/OnnxTextEmbeddings.PgVector/OnnxTextEmbeddings.PgVector.csproj" />
+    <ProjectReference Include="../../src/OnnxTextEmbeddings.SqliteVec/OnnxTextEmbeddings.SqliteVec.csproj" />
+    <ProjectReference Include="../../src/OnnxTextEmbeddings.SqlServer/OnnxTextEmbeddings.SqlServer.csproj" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit.v3" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../shared/PortableFilterConformance.cs" Link="PortableFilterConformance.cs" />
   </ItemGroup>
 </Project>

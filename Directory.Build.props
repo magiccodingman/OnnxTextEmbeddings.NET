@@ -14,6 +14,8 @@
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <RepositoryUrl>https://github.com/magiccodingman/OnnxTextEmbeddings.NET</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
+    <UseLocalStackDependencies Condition="'$(UseLocalStackDependencies)' == ''">false</UseLocalStackDependencies>
+    <StackDependencyRoot Condition="'$(StackDependencyRoot)' == ''">$(MSBuildThisFileDirectory)..</StackDependencyRoot>
     <Authors>Lance Wright</Authors>
     <Company>magiccodingman</Company>
     <Copyright>Copyright © Lance Wright</Copyright>

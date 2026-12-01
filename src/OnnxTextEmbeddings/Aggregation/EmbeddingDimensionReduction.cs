@@ -7,6 +7,18 @@ namespace OnnxTextEmbeddings;
 /// <summary>Deterministic dimension-reduction helpers for embedding-space-compatible query/document transforms.</summary>
 public static class EmbeddingDimensionReduction
 {
+    private const int MaximumCachedPlans = 16;
+    private const int MaximumCachedPlanBytes = 1024 * 1024;
+    private static readonly object PlanCacheGate = new();
+    private static readonly Dictionary<int, SrhtPlan> Plans = new();
+    private static readonly Queue<int> PlanOrder = new();
+    private static int cachedPlanBytes;
+
+    internal static (int Count, int Bytes) GetPlanCacheInfo()
+    {
+        lock (PlanCacheGate)
+            return (Plans.Count, cachedPlanBytes);
+    }
     public static QueryEmbedding ReduceDimensions(
         this QueryEmbedding query,
         int outputDimensions,
@@ -147,28 +159,52 @@ public static class EmbeddingDimensionReduction
     private static float[] ReduceSrhtV1(ReadOnlySpan<float> source, int outputDimensions)
     {
         var sourceDimensions = source.Length;
-        var paddedDimensions = NextPowerOfTwo(sourceDimensions);
+        var plan = GetPlan(sourceDimensions);
+        var paddedDimensions = plan.PaddedDimensions;
         var work = new double[paddedDimensions];
+        var signs = plan.Signs;
         for (var i = 0; i < sourceDimensions; i++)
-            work[i] = source[i] * DeterministicSign(sourceDimensions, i);
+            work[i] = source[i] * signs[i];
 
         FastWalshHadamard(work);
         var normalization = 1.0 / Math.Sqrt(paddedDimensions);
         for (var i = 0; i < work.Length; i++)
             work[i] *= normalization;
 
-        var coordinates = Enumerable.Range(0, paddedDimensions)
-            .Select(index => new Coordinate(index, DeterministicCoordinateKey(sourceDimensions, index)))
-            .OrderBy(x => x.Key)
-            .ThenBy(x => x.Index)
-            .Take(outputDimensions)
-            .ToArray();
-
+        var coordinates = plan.Coordinates;
         var result = new float[outputDimensions];
         for (var i = 0; i < result.Length; i++)
-            result[i] = (float)work[coordinates[i].Index];
+            result[i] = (float)work[coordinates[i]];
         EmbeddingVectorMath.NormalizeInPlace(result);
         return result;
+    }
+
+    private static SrhtPlan GetPlan(int sourceDimensions)
+    {
+        var paddedDimensions = NextPowerOfTwo(sourceDimensions);
+        var estimatedBytes = (long)sourceDimensions + (long)paddedDimensions * sizeof(int);
+        if (estimatedBytes > MaximumCachedPlanBytes)
+            return new SrhtPlan(sourceDimensions, paddedDimensions);
+
+        lock (PlanCacheGate)
+        {
+            if (Plans.TryGetValue(sourceDimensions, out var existing))
+                return existing;
+
+            // Build once while holding the cache gate. The bounded immutable plans can be reused
+            // concurrently without exposing their arrays or multiplying cold-start allocations.
+            var plan = new SrhtPlan(sourceDimensions, paddedDimensions);
+            while (Plans.Count >= MaximumCachedPlans || cachedPlanBytes + plan.Bytes > MaximumCachedPlanBytes)
+            {
+                var oldest = PlanOrder.Dequeue();
+                cachedPlanBytes -= Plans[oldest].Bytes;
+                Plans.Remove(oldest);
+            }
+            Plans.Add(sourceDimensions, plan);
+            PlanOrder.Enqueue(sourceDimensions);
+            cachedPlanBytes += plan.Bytes;
+            return plan;
+        }
     }
 
     private static void FastWalshHadamard(Span<double> values)
@@ -209,6 +245,8 @@ public static class EmbeddingDimensionReduction
     {
         if (value <= 0)
             throw new ArgumentOutOfRangeException(nameof(value));
+        if (value > 1 << 30)
+            throw new ArgumentOutOfRangeException(nameof(value), "The requested transform exceeds the supported dimension range.");
         var result = 1;
         while (result < value)
             result = checked(result << 1);
@@ -228,4 +266,29 @@ public static class EmbeddingDimensionReduction
     }
 
     private readonly record struct Coordinate(int Index, ulong Key);
+
+    private sealed class SrhtPlan
+    {
+        private readonly sbyte[] signs;
+        private readonly int[] coordinates;
+
+        public SrhtPlan(int sourceDimensions, int paddedDimensions)
+        {
+            PaddedDimensions = paddedDimensions;
+            signs = new sbyte[sourceDimensions];
+            for (var i = 0; i < signs.Length; i++)
+                signs[i] = (sbyte)DeterministicSign(sourceDimensions, i);
+            coordinates = Enumerable.Range(0, paddedDimensions)
+                .Select(index => new Coordinate(index, DeterministicCoordinateKey(sourceDimensions, index)))
+                .OrderBy(x => x.Key)
+                .ThenBy(x => x.Index)
+                .Select(x => x.Index)
+                .ToArray();
+        }
+
+        public int PaddedDimensions { get; }
+        public int Bytes => signs.Length + coordinates.Length * sizeof(int);
+        public ReadOnlySpan<sbyte> Signs => signs;
+        public ReadOnlySpan<int> Coordinates => coordinates;
+    }
 }

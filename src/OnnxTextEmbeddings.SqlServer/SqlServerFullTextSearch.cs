@@ -136,7 +136,8 @@ public sealed class SqlServerFullTextSearch
         var function = lexicalQuery.QueryMode == SqlServerFullTextQueryMode.FreeText ? "FREETEXTTABLE" : "CONTAINSTABLE";
         var portableFilter = SearchFilterSqlCompiler.Compile(
             lexicalQuery.Filter,
-            logical => $"t.{SqlServerSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical))}");
+            logical => $"t.{SqlServerSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical))}",
+            SearchFilterSqlDialect.SqlServer);
         var where = new List<string>();
         if (!string.IsNullOrWhiteSpace(portableFilter.Sql)) where.Add(portableFilter.Sql);
         if (!string.IsNullOrWhiteSpace(lexicalQuery.AdditionalWhereSql)) where.Add($"({lexicalQuery.AdditionalWhereSql})");

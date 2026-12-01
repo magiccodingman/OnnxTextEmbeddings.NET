@@ -14,8 +14,10 @@
     <IsAotCompatible>true</IsAotCompatible>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="ModelArtifacts.NET" />
-    <PackageReference Include="OnnxModelRuntime.NET" />
+    <PackageReference Include="ModelArtifacts.NET" Condition="'$(UseLocalStackDependencies)' != 'true'" />
+    <PackageReference Include="OnnxModelRuntime.NET" Condition="'$(UseLocalStackDependencies)' != 'true'" />
+    <ProjectReference Include="$(StackDependencyRoot)/ModelArtifacts.NET/src/ModelArtifacts/ModelArtifacts.csproj" Condition="'$(UseLocalStackDependencies)' == 'true'" />
+    <ProjectReference Include="$(StackDependencyRoot)/OnnxModelRuntime.NET/src/OnnxModelRuntime/OnnxModelRuntime.csproj" Condition="'$(UseLocalStackDependencies)' == 'true'" />
     <PackageReference Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Include="Tokenizers.HuggingFace" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />

@@ -50,6 +50,19 @@ public sealed class SqliteFts5LexicalSearch
 
         var selected = fields ?? Array.Empty<SearchFieldWeight>();
         var (weights, searchColumns) = ResolveFields(lexicalQuery, selected);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (weights.All(weight => weight == 0))
+            return new DatabaseLexicalSearchResult<TKey>
+            {
+                Results = Array.Empty<LexicalSearchResult<TKey>>(),
+                Retrieval = new LexicalCandidateRetrievalInfo
+                {
+                    Provider = "SQLite/FTS5",
+                    Mode = $"BM25/{lexicalQuery.QueryMode}/NoFields",
+                    RequestedCount = options.Top,
+                    ReturnedCount = 0
+                }
+            };
         var table = SqliteVecSemanticSearch.QuoteIdentifier(lexicalQuery.Table);
         var itemKey = SqliteVecSemanticSearch.QuoteIdentifier(lexicalQuery.ItemKeyColumn);
         var weightsSql = string.Join(", ", weights.Select(weight => weight.ToString("R", CultureInfo.InvariantCulture)));
@@ -62,7 +75,8 @@ public sealed class SqliteFts5LexicalSearch
 
         var portableFilter = SearchFilterSqlCompiler.Compile(
             lexicalQuery.Filter,
-            logical => SqliteVecSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical)));
+            logical => SqliteVecSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical)),
+            SearchFilterSqlDialect.Sqlite);
         var where = new List<string> { $"{table} MATCH $ote_lexical_query" };
         if (!string.IsNullOrWhiteSpace(portableFilter.Sql)) where.Add(portableFilter.Sql);
         if (!string.IsNullOrWhiteSpace(lexicalQuery.AdditionalWhereSql)) where.Add($"({lexicalQuery.AdditionalWhereSql})");

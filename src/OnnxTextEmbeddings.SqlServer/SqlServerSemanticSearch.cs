@@ -133,7 +133,8 @@ public sealed class SqlServerSemanticSearch(ISemanticCandidateReranker reranker)
 
         var portableFilter = SearchFilterSqlCompiler.Compile(
             candidateQuery.Filter,
-            logical => $"t.{QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical))}");
+            logical => $"t.{QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical))}",
+            SearchFilterSqlDialect.SqlServer);
         var where = new List<string> { $"t.{fingerprint} = @ote_fingerprint" };
         if (!string.IsNullOrWhiteSpace(portableFilter.Sql)) where.Add(portableFilter.Sql);
         if (!string.IsNullOrWhiteSpace(candidateQuery.AdditionalWhereSql)) where.Add($"({candidateQuery.AdditionalWhereSql})");
