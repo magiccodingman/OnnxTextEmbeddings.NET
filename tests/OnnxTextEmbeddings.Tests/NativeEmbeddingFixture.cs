@@ -14,7 +14,7 @@ internal sealed class NativeEmbeddingFixture : IDisposable
 
     public NativeEmbeddingFixture(string truncation = "null", string padding = "null", bool specialTokens = false)
     {
-        Root = Directory.CreateTempSubdirectory("ote-native-regression-").FullName;
+        Root = System.IO.Directory.CreateTempSubdirectory("ote-native-regression-").FullName;
         Directory = System.IO.Path.Combine(Root, "model");
         System.IO.Directory.CreateDirectory(Directory);
         File.WriteAllBytes(System.IO.Path.Combine(Directory, "model_a.onnx"), Convert.FromBase64String(ModelA));

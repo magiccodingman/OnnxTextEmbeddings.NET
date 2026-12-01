@@ -63,7 +63,7 @@ If application validation fails, the candidate is discarded and the previous cur
 
 ## Offline behavior
 
-When a remote source cannot be resolved but a valid current managed snapshot exists, ModelArtifacts returns that current snapshot as an offline fallback. The embedding service can therefore continue starting/serving with known-good artifacts during a Hugging Face/CDN/network outage.
+When remote resolution or a transient asset transfer fails and a validated current snapshot exists, ModelArtifacts can return it as an offline fallback. Integrity failures, malformed sources and caller cancellation remain errors. The embedding service can therefore continue starting/serving with known-good artifacts during a Hugging Face/CDN/network outage.
 
 Without any current snapshot, the source failure is surfaced normally.
 
@@ -73,9 +73,9 @@ Without any current snapshot, the source failure is surfaced normally.
 bool changed = await embeddingService.UpdateModelAsync();
 ```
 
-A new candidate is fully tokenizer/runtime validated before promotion. Only after it works does the service swap references. Requests already executing may finish on the previous `OnnxModelRuntime`; new requests use the replacement after the swap.
+A new candidate is fully tokenizer/runtime validated before promotion. Only after it works does the service atomically publish one immutable generation. Each operation retains that generation's tokenizer, chunker, runtime, identity and artifact lease until it finishes; new requests acquire the replacement.
 
-Old sessions are disposed before old managed snapshots are cleaned, avoiding common Windows locked-native-file failures.
+Old generations drain before runtime and tokenizer disposal, then release their independent snapshot leases. Cleanup respects live leases across processes.
 
 ## Artifact fingerprint vs embedding-space fingerprint
 
@@ -85,7 +85,7 @@ These are intentionally different responsibilities.
 
 `EmbeddingSpaceFingerprint` belongs to OnnxTextEmbeddings.NET and is persisted with vectors to answer a stronger question: can these vectors legitimately be compared?
 
-The refactor preserves the historical OnnxTextEmbeddings fingerprint algorithm over the embedding runtime asset subset so existing persisted vectors are not invalidated merely because generic cache ownership moved into ModelArtifacts.NET.
+The v2 identity contract includes canonical asset paths and bytes, the selected ONNX graph and tokenizer, and the effective preprocessing/output contract. This intentionally changes identities. Existing v1 vectors must be rebuilt or migrated only through a separately proven equivalence procedure; never relabel them automatically. `EmbeddingSpaceIdentityVersion` remains 2 for reduced vectors whose derived fingerprint is an opaque hash. See [lifecycle and identity migration](embedding-lifecycle-and-identity.md).
 
 A genuine embedding-space fingerprint change still means persisted vectors need regeneration before comparison with new queries. Search throws `EmbeddingSpaceMismatchException` instead of returning invalid rankings.
 

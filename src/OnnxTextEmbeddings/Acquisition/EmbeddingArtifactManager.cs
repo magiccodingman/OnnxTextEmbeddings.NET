@@ -68,12 +68,18 @@ internal sealed class EmbeddingArtifactManager : IDisposable
                 var snapshot = await LoadSnapshotAsync(candidate.Snapshot, cancellationToken).ConfigureAwait(false);
                 return new ModelCandidate(candidate, snapshot);
             }
-            catch
+            catch (Exception failure)
             {
                 try
                 {
                     if (candidate.RequiresPromotion)
                         await manager.DiscardAsync(candidate, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception cleanupError)
+                {
+                    // Preserve the actionable tokenizer/model validation error; cleanup failure must
+                    // not turn it into a misleading download/discard error.
+                    failure.Data["ArtifactCandidateCleanupError"] = cleanupError;
                 }
                 finally { candidate.Dispose(); }
                 throw;

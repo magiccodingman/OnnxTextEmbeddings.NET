@@ -45,7 +45,6 @@ public sealed class PgVectorAdvancedSearch(
             if (stage.Kind == SearchRetrievalKind.Semantic)
             {
                 var configured = plan.Semantic ?? throw new InvalidOperationException("The SearchQuery contains a semantic stage but the PgVectorSearchPlan has no Semantic mapping.");
-                resolvedSemanticQuery ??= await embeddingService.EmbedQueryAsync(query.Text, cancellationToken).ConfigureAwait(false);
                 var selectedFields = stage.Fields.Count == 0 ? configured.IncludeFields : stage.Fields.Where(field => field.Weight > 0 && (configured.IncludeFields is null || configured.IncludeFields.Contains(field.Name, StringComparer.Ordinal))).Select(field => field.Name).ToArray();
                 var fieldWeights = stage.Fields.Count == 0
                     ? configured.QueryFieldWeights
@@ -56,6 +55,8 @@ public sealed class PgVectorAdvancedSearch(
                     IncludeFields = selectedFields,
                     QueryFieldWeights = fieldWeights
                 };
+                if (semanticConfig.IncludeFields is { Count: 0 }) continue;
+                resolvedSemanticQuery ??= await embeddingService.EmbedQueryAsync(query.Text, cancellationToken).ConfigureAwait(false);
                 var result = await semanticSearch.SearchAsync<TKey>(
                     connection,
                     resolvedSemanticQuery,

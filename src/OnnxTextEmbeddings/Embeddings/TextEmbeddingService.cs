@@ -333,7 +333,9 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
                 catch (Exception cleanupError) { logger.LogDebug(cleanupError, "Unable to dispose a failed candidate ONNX runtime."); }
             }
             try { candidateTokenizer?.Dispose(); }
-            finally { candidateLease?.Dispose(); }
+            catch (Exception cleanupError) { logger.LogDebug(cleanupError, "Unable to dispose a failed candidate tokenizer."); }
+            try { candidateLease?.Dispose(); }
+            catch (Exception cleanupError) { logger.LogDebug(cleanupError, "Unable to release a failed candidate artifact lease."); }
 
             if (candidate is { RequiresPromotion: true })
             {
@@ -354,8 +356,8 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
         }
         finally
         {
-            candidate?.Dispose();
-            _initializationLock.Release();
+            try { candidate?.Dispose(); }
+            finally { _initializationLock.Release(); }
         }
     }
 
@@ -555,6 +557,7 @@ internal sealed class TextEmbeddingService : ITextEmbeddingService
         ModelId = snapshot.ModelId,
         SourceRevision = snapshot.SourceRevision,
         EmbeddingSpaceFingerprint = snapshot.EmbeddingSpaceFingerprint,
+        EmbeddingSpaceIdentityVersion = EmbeddingSpaceIdentity.Version,
         IsNormalized = true
     };
 

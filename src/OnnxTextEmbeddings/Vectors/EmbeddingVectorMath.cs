@@ -88,6 +88,12 @@ public static class EmbeddingVectorMath
         if (IsInteger(left.Format) && IsInteger(right.Format))
             return IntegerCosine(left, right);
 
+        // The mixed-format path computes its own floating-point norm, but the
+        // integer encoding must still satisfy the same contract as persisted or
+        // integer-only vectors (including its stored inverse norm).
+        if (IsInteger(left.Format)) ValidateIntegerPayload(left);
+        if (IsInteger(right.Format)) ValidateIntegerPayload(right);
+
         double dot = 0;
         double leftNorm = 0;
         double rightNorm = 0;
@@ -175,6 +181,11 @@ public static class EmbeddingVectorMath
         var scale = maxAbs / 127f;
         if (scale == 0)
             throw new EmbeddingVectorFormatException("Vector magnitude is too small for the INT8 scale encoding.");
+        // At Float32.MaxValue, rounding the scale upward can make 127 * scale
+        // overflow. One representable step down keeps the encoding finite while
+        // preserving the ordinary quantization path and its existing output bits.
+        if (!float.IsFinite(127f * scale))
+            scale = MathF.BitDecrement(scale);
         var data = new byte[values.Length];
         double integerNormSquared = 0;
         for (var i = 0; i < values.Length; i++)
@@ -338,6 +349,8 @@ public static class EmbeddingVectorMath
         var value = ReadIntegerComponent(vector, index);
         if (value == (vector.Format == EmbeddingVectorFormat.Int8 ? -128 : -8))
             throw new EmbeddingVectorFormatException("Payload contains a value outside the symmetric quantization scheme.");
+        if (!float.IsFinite(value * vector.Quantization!.Scale))
+            throw new EmbeddingVectorFormatException("Quantized payload overflows the finite Float32 range.");
         return value;
     }
 
@@ -349,8 +362,6 @@ public static class EmbeddingVectorMath
         {
             var value = ReadValidatedIntegerComponent(vector, i);
             normSquared += value * value;
-            if (!float.IsFinite(value * quantization.Scale))
-                throw new EmbeddingVectorFormatException("Quantized payload overflows the finite Float32 range.");
         }
         ValidateInverseNorm(quantization, normSquared);
     }

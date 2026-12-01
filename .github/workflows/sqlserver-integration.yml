@@ -33,6 +33,10 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+
+      - name: Prepare companion review packages
+        if: github.head_ref == 'fix/engineering-review-2026-11-30' || github.ref_name == 'fix/engineering-review-2026-11-30'
+        uses: ./.github/actions/prepare-review-stack
       - name: Install SQL Server Full-Text Search
         shell: bash
         run: |

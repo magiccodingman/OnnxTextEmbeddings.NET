@@ -16,6 +16,7 @@
     <RepositoryType>git</RepositoryType>
     <UseLocalStackDependencies Condition="'$(UseLocalStackDependencies)' == ''">false</UseLocalStackDependencies>
     <StackDependencyRoot Condition="'$(StackDependencyRoot)' == ''">$(MSBuildThisFileDirectory)..</StackDependencyRoot>
+    <RestoreAdditionalProjectSources Condition="'$(UseReviewStackPackages)' == 'true'">$(RestoreAdditionalProjectSources);$(MSBuildThisFileDirectory).artifacts/review-dependencies/feed</RestoreAdditionalProjectSources>
     <Authors>Lance Wright</Authors>
     <Company>magiccodingman</Company>
     <Copyright>Copyright © Lance Wright</Copyright>

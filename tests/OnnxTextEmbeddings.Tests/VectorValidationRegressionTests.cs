@@ -87,4 +87,57 @@ public sealed class VectorValidationRegressionTests
         EmbeddingVectorMath.NormalizeInPlace(tiny);
         Assert.All(tiny, value => Assert.InRange(value, .70f, .72f));
     }
+
+    [Theory]
+    [InlineData(EmbeddingVectorFormat.Int8)]
+    [InlineData(EmbeddingVectorFormat.Int4)]
+    public void MalformedIntegerPayloadsAreRejectedForBothIntegerAndMixedScoring(EmbeddingVectorFormat format)
+    {
+        var valid = EmbeddingVector.FromFloat32([1f, -.5f, .25f], format);
+        var invalidRange = valid with { Data = valid.Data.ToArray() };
+        invalidRange.Data[0] = format == EmbeddingVectorFormat.Int8
+            ? (byte)0x80
+            : (byte)((invalidRange.Data[0] & 0xf0) | 0x08);
+        var malformed = new[]
+        {
+            valid with { Quantization = valid.Quantization! with { InverseIntegerNorm = 1f } },
+            valid with { Quantization = valid.Quantization! with { Scale = float.MaxValue } },
+            valid with { Data = new byte[valid.Data.Length] },
+            invalidRange
+        };
+        var floating = EmbeddingVector.FromFloat32([1f, -.5f, .25f]);
+        foreach (var invalid in malformed)
+        {
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingVectorMath.Validate(invalid));
+            Assert.Throws<EmbeddingVectorFormatException>(() => invalid.ToFloat32());
+            Assert.Throws<EmbeddingVectorFormatException>(() => invalid.ConvertTo(format));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingSerializer.SerializeVector(invalid));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingVectorMath.CosineSimilarity(invalid, valid));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingVectorMath.CosineSimilarity(valid, invalid));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingVectorMath.CosineSimilarity(invalid, floating));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingVectorMath.CosineSimilarity(floating, invalid));
+
+            // Modify an ordinary v1 wire payload as an external producer could.
+            var bytes = EmbeddingSerializer.SerializeVector(valid);
+            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(20, 4), invalid.Quantization!.Scale);
+            BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(24, 4), invalid.Quantization.InverseIntegerNorm);
+            invalid.Data.CopyTo(bytes.AsSpan(28));
+            Assert.Throws<EmbeddingVectorFormatException>(() => EmbeddingSerializer.DeserializeVector(bytes));
+        }
+    }
+
+    [Theory]
+    [InlineData(EmbeddingVectorFormat.Int8)]
+    [InlineData(EmbeddingVectorFormat.Int4)]
+    public void MaximumFiniteComponentsRemainFiniteAfterIntegerQuantization(EmbeddingVectorFormat format)
+    {
+        var vector = EmbeddingVector.FromFloat32([float.MaxValue, -float.MaxValue], format);
+        EmbeddingVectorMath.Validate(vector);
+        var decoded = EmbeddingSerializer.DeserializeVector(EmbeddingSerializer.SerializeVector(vector)).ToFloat32();
+        Assert.All(decoded, value => Assert.True(float.IsFinite(value)));
+        Assert.InRange(decoded[0] / float.MaxValue, .999999f, 1f);
+        Assert.InRange(decoded[1] / -float.MaxValue, .999999f, 1f);
+        Assert.InRange(EmbeddingVectorMath.CosineSimilarity(vector, vector), .999999f, 1f);
+        Assert.InRange(EmbeddingVectorMath.CosineSimilarity(vector, EmbeddingVector.FromFloat32([1f, -1f])), .999999f, 1f);
+    }
 }

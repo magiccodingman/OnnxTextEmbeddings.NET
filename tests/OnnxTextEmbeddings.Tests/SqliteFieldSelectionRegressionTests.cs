@@ -61,7 +61,7 @@ public sealed class SqliteFieldSelectionRegressionTests
         var disabled = SearchQuery.Create("hello").Semantic(SearchFieldWeight.Create("content", 0));
         Assert.Empty(await advanced.SearchAsync<string>(connection, disabled, plan, cancellationToken: token));
         var defaultFields = SearchQuery.Create("hello").Semantic();
-        Assert.Empty(await advanced.SearchAsync<string>(connection, defaultFields, plan with { Semantic = mapping with { IncludeFields = [] } }, query, cancellationToken: token));
+        Assert.Empty(await advanced.SearchAsync<string>(connection, defaultFields, plan with { Semantic = mapping with { IncludeFields = [] } }, cancellationToken: token));
 
         var noLexical = await lexical.SearchAsync<string>(connection, "hello", lexicalMapping, [SearchFieldWeight.Create("body", 0)], cancellationToken: token);
         Assert.Empty(noLexical.Results);

@@ -302,8 +302,8 @@ public static class SearchFilterSqlCompiler
             (SearchFilterSqlDialect.PostgreSql, SearchStringOperator.StartsWith) => TextEquals($"left({text}, char_length({parameter})) COLLATE \"C\"", parameter, dialect),
             (SearchFilterSqlDialect.PostgreSql, SearchStringOperator.EndsWith) => TextEquals($"right({text}, char_length({parameter})) COLLATE \"C\"", parameter, dialect),
             (SearchFilterSqlDialect.SqlServer, SearchStringOperator.Contains) => $"CHARINDEX(CONVERT(nvarchar(max), {parameter}) COLLATE Latin1_General_100_BIN2, {text}) > 0",
-            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.StartsWith) => TextEquals($"LEFT({text}, LEN(CONVERT(nvarchar(max), {parameter}) + N'#') - 1)", parameter, dialect),
-            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.EndsWith) => TextEquals($"RIGHT({text}, LEN(CONVERT(nvarchar(max), {parameter}) + N'#') - 1)", parameter, dialect),
+            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.StartsWith) => TextEquals($"LEFT({text}, DATALENGTH(CONVERT(nvarchar(max), {parameter})) / 2)", parameter, dialect),
+            (SearchFilterSqlDialect.SqlServer, SearchStringOperator.EndsWith) => TextEquals($"RIGHT({text}, DATALENGTH(CONVERT(nvarchar(max), {parameter})) / 2)", parameter, dialect),
             _ => throw new ArgumentOutOfRangeException(nameof(filter.Operator))
         };
         return $"({field} IS NOT NULL AND {predicate})";

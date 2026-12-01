@@ -16,7 +16,8 @@ public static class ServiceCollectionExtensions
         options.Validate();
 
         services.AddSingleton(options);
-        services.AddSingleton(new HttpClient
+        // ModelArtifacts follows redirects explicitly so private source headers are scoped to trusted origins.
+        services.AddSingleton(_ => new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
         {
             Timeout = Timeout.InfiniteTimeSpan
         });
