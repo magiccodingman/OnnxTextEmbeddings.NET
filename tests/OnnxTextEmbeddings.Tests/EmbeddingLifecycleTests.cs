@@ -93,15 +93,18 @@ public sealed class EmbeddingLifecycleTests
         finally { gate.Release(); }
     }
 
-    [Fact]
-    public async Task ConcurrentDisposal_JoinsAnExecutingAdapterBeforeCompleting()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConcurrentDisposal_JoinsAnExecutingAdapterBeforeCompleting(bool completesDespiteCancellation)
     {
         using var fixture = new NativeEmbeddingFixture();
         using var gate = new ExecutionGate();
         EmbeddingRuntime? capturedRuntime = null;
         await using var owned = fixture.CreateService(runtimeFactory: (snapshot, executor) =>
-            capturedRuntime = CreateRuntime(snapshot, new GatedExecutor(executor, gate)));
+            capturedRuntime = CreateRuntime(snapshot, new GatedExecutor(executor, gate, completesDespiteCancellation)));
         await owned.Service.WaitUntilReadyAsync(TestContext.Current.CancellationToken);
+        var originalFingerprint = owned.Service.ModelInfo!.EmbeddingSpaceFingerprint;
         var query = owned.Service.EmbedQueryAsync("alpha beta", TestContext.Current.CancellationToken);
         try
         {
@@ -111,16 +114,32 @@ public sealed class EmbeddingLifecycleTests
 
             Assert.Same(disposal, concurrentDisposal);
             Assert.Equal(EmbeddingServiceState.Disposed, owned.Service.Status.State);
+            // CancelAsync publishes service disposal before its callbacks reach the linked operation
+            // token. Wait for that token itself so this proves ownership *after cancellation*, without
+            // relying on whether a fast native inference beats asynchronous callback propagation.
+            await gate.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+            Assert.False(gate.Exited.Task.IsCompleted);
             Assert.False(disposal.IsCompleted);
             Assert.False(query.IsCompleted);
+            Assert.Equal(1, capturedRuntime!.GetRuntimeInfo().ActiveRequests);
             await Assert.ThrowsAsync<ObjectDisposedException>(() =>
                 owned.Service.EmbedQueryAsync("gamma", TestContext.Current.CancellationToken));
 
             gate.Release();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+            if (completesDespiteCancellation)
+            {
+                // The generic runtime transfers a successful adapter response to its caller even
+                // after cancellation. It must still retain the generation until Execute returns.
+                var completed = await query.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
+                Assert.Equal([1f, 0f], completed.Vector.ToFloat32());
+                Assert.Equal(originalFingerprint, completed.Identity.EmbeddingSpaceFingerprint);
+            }
+            else
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => query);
+            Assert.True(gate.Exited.Task.IsCompleted);
             await disposal.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
             Assert.Null(owned.Service.ModelInfo);
-            Assert.Equal(0, capturedRuntime!.GetRuntimeInfo().HealthyModelInstanceCount);
+            Assert.Equal(0, capturedRuntime.GetRuntimeInfo().HealthyModelInstanceCount);
             Assert.Equal(EmbeddingServiceState.Disposed, owned.Service.Status.State);
         }
         finally { gate.Release(); }
@@ -148,7 +167,17 @@ public sealed class EmbeddingLifecycleTests
             Assert.Equal(EmbeddingServiceState.Disposed, owned.Service.Status.State);
 
             gate.Release();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => initialization);
+            var failure = await Record.ExceptionAsync(() => initialization);
+            if (failure is OperationCanceledException canceled)
+                Assert.True(canceled.CancellationToken.IsCancellationRequested);
+            else
+            {
+                // If linked-token callbacks lose the race to validation, the service's disposed
+                // publication guard rejects the candidate instead. Accept only that specific guard,
+                // not an unrelated disposed tokenizer/runtime. Both paths must retire the candidate.
+                var disposed = Assert.IsType<ObjectDisposedException>(failure);
+                Assert.Equal(typeof(TextEmbeddingService).FullName, disposed.ObjectName);
+            }
             await disposal.WaitAsync(TimeSpan.FromSeconds(20), TestContext.Current.CancellationToken);
             Assert.NotNull(capturedRuntime);
             Assert.Equal(0, capturedRuntime.GetRuntimeInfo().HealthyModelInstanceCount);
@@ -190,15 +219,26 @@ public sealed class EmbeddingLifecycleTests
             await Task.Delay(10, timeout.Token);
     }
 
-    private sealed class GatedExecutor(EmbeddingOnnxExecutor inner, ExecutionGate gate) : IOnnxModelExecutor<TokenizedModelInput, float[]>
+    private sealed class GatedExecutor(
+        EmbeddingOnnxExecutor inner,
+        ExecutionGate gate,
+        bool completesDespiteCancellation = false) : IOnnxModelExecutor<TokenizedModelInput, float[]>
     {
         public float[] Execute(InferenceSession session, TokenizedModelInput input, CancellationToken cancellationToken = default)
         {
             // Initialization uses the known single-token validation input. All user work uses the real
             // native session after a deterministic gate; deliberately do not abandon a borrowed input.
-            if (!(input.InputIds.Length == 1 && input.InputIds[0] == 11))
+            if (input.InputIds.Length == 1 && input.InputIds[0] == 11)
+                return inner.Execute(session, input, cancellationToken);
+
+            using var cancellationRegistration = cancellationToken.Register(gate.ObserveCancellation);
+            try
+            {
                 gate.EnterAndWait();
-            return inner.Execute(session, input, cancellationToken);
+                return inner.Execute(session, input,
+                    completesDespiteCancellation ? CancellationToken.None : cancellationToken);
+            }
+            finally { gate.Exit(); }
         }
     }
 
@@ -206,12 +246,16 @@ public sealed class EmbeddingLifecycleTests
     {
         private readonly ManualResetEventSlim release = new();
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource CancellationObserved { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Exited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void EnterAndWait()
         {
             Entered.TrySetResult();
             if (!release.Wait(TimeSpan.FromSeconds(30)))
                 throw new TimeoutException("The test did not release the controlled native execution gate.");
         }
+        public void ObserveCancellation() => CancellationObserved.TrySetResult();
+        public void Exit() => Exited.TrySetResult();
         public void Release() => release.Set();
         public void Dispose() => release.Dispose();
     }
