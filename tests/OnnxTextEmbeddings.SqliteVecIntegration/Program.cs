@@ -179,6 +179,13 @@ async Task VerifyNarrowExactScanAsync(SqliteVecStorageKind storageKind, string s
     ];
     foreach (var variant in variants)
     {
+        // Distance alone defines the ordering. At a tied cutoff the two legal query plans
+        // may choose different rows, so compare rank scores and validate every payload
+        // against the complete eligible set rather than imposing an undocumented tie-break.
+        var eligible = await search.FindCandidatesAsync<string>(connection, query, variant,
+            new DatabaseSemanticSearchOptions { Top = 1, CandidateCount = 20 }, Configure);
+        var byPayload = eligible.Candidates.ToDictionary(candidate =>
+            (candidate.ItemKey, candidate.FieldName, Json: EmbeddingSerializer.SerializeJson(candidate.Embedding)));
         foreach (var count in new[] { 1, 2, 5, 20 })
         {
             var options = new DatabaseSemanticSearchOptions { Top = 1, CandidateCount = count };
@@ -187,16 +194,31 @@ async Task VerifyNarrowExactScanAsync(SqliteVecStorageKind storageKind, string s
             if (full.Candidates.Count != narrow.Candidates.Count || narrow.Retrieval.Approximate ||
                 !narrow.Retrieval.Mode.Contains("/NarrowPayload", StringComparison.Ordinal))
                 throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan candidate count/mode mismatch.");
-            for (var index = 0; index < full.Candidates.Count; index++)
+            if (!full.Candidates.Select(candidate => candidate.NativeSimilarity)
+                .SequenceEqual(narrow.Candidates.Select(candidate => candidate.NativeSimilarity)))
+                throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan changed the ranked distance sequence (count {count}).");
+            var chosen = narrow.Candidates.Select(candidate =>
+                (candidate.ItemKey, candidate.FieldName, Json: EmbeddingSerializer.SerializeJson(candidate.Embedding))).ToHashSet();
+            if (chosen.Count != narrow.Candidates.Count)
+                throw new InvalidOperationException("Narrow scan duplicated a physical fixture row.");
+            foreach (var actual in narrow.Candidates)
             {
-                var expected = full.Candidates[index];
-                var actual = narrow.Candidates[index];
-                if (expected.ItemKey != actual.ItemKey || expected.FieldName != actual.FieldName ||
-                    expected.FieldWeight != actual.FieldWeight || expected.NativeSimilarity != actual.NativeSimilarity ||
-                    EmbeddingSerializer.SerializeJson(expected.Embedding) != EmbeddingSerializer.SerializeJson(actual.Embedding))
-                    throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan changed winner or payload at {index} (count {count}).");
+                var key = (actual.ItemKey, actual.FieldName, Json: EmbeddingSerializer.SerializeJson(actual.Embedding));
+                if (!byPayload.TryGetValue(key, out var expected) ||
+                    expected.FieldWeight != actual.FieldWeight || expected.NativeSimilarity != actual.NativeSimilarity)
+                    throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan returned an ineligible or mismatched payload (count {count}).");
                 if (actual.ItemKey is "other-tenant" or "foreign-space")
                     throw new InvalidOperationException("Narrow scan widened metadata or embedding-space eligibility.");
+            }
+            if (full.Candidates.Count > 0)
+            {
+                var cutoff = full.Candidates[^1].NativeSimilarity;
+                foreach (var required in eligible.Candidates.Where(candidate => candidate.NativeSimilarity > cutoff))
+                {
+                    var key = (required.ItemKey, required.FieldName, Json: EmbeddingSerializer.SerializeJson(required.Embedding));
+                    if (!chosen.Contains(key))
+                        throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan omitted a row strictly above the tied cutoff.");
+                }
             }
         }
         void Configure(SqliteCommand command)
@@ -209,8 +231,8 @@ async Task VerifyNarrowExactScanAsync(SqliteVecStorageKind storageKind, string s
     var searchOptions = new DatabaseSemanticSearchOptions { Top = 4, CandidateCount = 10 };
     var baselineResults = await search.SearchAsync<string>(connection, query, mapping, searchOptions);
     var narrowResults = await search.SearchAsync<string>(connection, query, mapping with { UseNarrowExactScan = true }, searchOptions);
-    if (!baselineResults.Results.Select(result => (result.Item, result.Score))
-        .SequenceEqual(narrowResults.Results.Select(result => (result.Item, result.Score))))
+    if (!baselineResults.Results.OrderBy(result => result.Item, StringComparer.Ordinal).Select(result => (result.Item, result.Score))
+        .SequenceEqual(narrowResults.Results.OrderBy(result => result.Item, StringComparer.Ordinal).Select(result => (result.Item, result.Score))))
         throw new InvalidOperationException($"sqlite-vec {storageKind} narrow scan changed reranked results.");
 }
 
