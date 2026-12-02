@@ -37,20 +37,21 @@ public sealed class SqlServerAdvancedSearch(
         foreach (var stage in query.Retrievals)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (stage.Weight == 0) continue;
+            if (stage.Weight == 0 || (stage.Fields.Count > 0 && stage.Fields.All(field => field.Weight == 0))) continue;
             var stageCount = query.ResolveCandidateCount(stage);
             var stageFilter = SearchFilter.CombineAnd(query.Filter, stage.Filter);
 
             if (stage.Kind == SearchRetrievalKind.Semantic)
             {
                 var configured = plan.Semantic ?? throw new InvalidOperationException("The SearchQuery contains a semantic stage but the SqlServerSearchPlan has no Semantic mapping.");
-                resolvedSemanticQuery ??= await embeddingService.EmbedQueryAsync(query.Text, cancellationToken).ConfigureAwait(false);
                 var semanticConfig = configured with
                 {
                     Filter = SearchFilter.CombineAnd(configured.Filter, stageFilter),
-                    IncludeFields = stage.Fields.Count == 0 ? null : stage.Fields.Where(field => field.Weight > 0).Select(field => field.Name).ToArray(),
-                    QueryFieldWeights = stage.Fields.Count == 0 ? null : stage.Fields.Where(field => field.Weight > 0).ToDictionary(field => field.Name, field => field.Weight, StringComparer.Ordinal)
+                    IncludeFields = stage.Fields.Count == 0 ? configured.IncludeFields : stage.Fields.Where(field => field.Weight > 0 && (configured.IncludeFields is null || configured.IncludeFields.Contains(field.Name, StringComparer.Ordinal))).Select(field => field.Name).ToArray(),
+                    QueryFieldWeights = stage.Fields.Count == 0 ? configured.QueryFieldWeights : stage.Fields.Where(field => field.Weight > 0).ToDictionary(field => field.Name, field => field.Weight, StringComparer.Ordinal)
                 };
+                if (semanticConfig.IncludeFields is { Count: 0 }) continue;
+                resolvedSemanticQuery ??= await embeddingService.EmbedQueryAsync(query.Text, cancellationToken).ConfigureAwait(false);
                 var result = await semanticSearch.SearchAsync<TKey>(
                     connection,
                     resolvedSemanticQuery,

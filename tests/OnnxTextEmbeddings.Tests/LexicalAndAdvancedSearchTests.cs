@@ -39,16 +39,16 @@ public sealed class LexicalAndAdvancedSearchTests
             ["TenantId"] = 42,
             ["Category"] = "Database",
             ["Updated"] = 11,
-            ["Title"] = "100%_SAFE restore"
+            ["Title"] = "100%_safe restore"
         };
 
         Assert.True(SearchFilterEvaluator.Matches(filter, values));
-        var compiled = SearchFilterSqlCompiler.Compile(filter, field => $"\"{field}\"");
+        var compiled = SearchFilterSqlCompiler.Compile(filter, field => $"\"{field}\"", SearchFilterSqlDialect.Sqlite);
         Assert.Contains("@ote_filter_0", compiled.Sql, StringComparison.Ordinal);
         Assert.DoesNotContain("Database", compiled.Sql, StringComparison.Ordinal);
         Assert.DoesNotContain("100%_safe", compiled.Sql, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(compiled.Parameters, parameter => Equals(parameter.Value, 42));
-        Assert.Contains(compiled.Parameters, parameter => Equals(parameter.Value, "%100\\%\\_safe%"));
+        Assert.Contains(compiled.Parameters, parameter => Equals(parameter.Value, "100%_safe"));
     }
 
     [Fact]
@@ -71,13 +71,13 @@ public sealed class LexicalAndAdvancedSearchTests
         Assert.True(SearchFilterEvaluator.Matches(negatedEqual, values));
         Assert.True(SearchFilterEvaluator.Matches(negatedContains, values));
 
-        var compiledNotEqual = SearchFilterSqlCompiler.Compile(notEqual, field => $"\"{field}\"");
-        var compiledNotIn = SearchFilterSqlCompiler.Compile(notIn, field => $"\"{field}\"");
-        var compiledNegatedEqual = SearchFilterSqlCompiler.Compile(negatedEqual, field => $"\"{field}\"");
-        var compiledNegatedContains = SearchFilterSqlCompiler.Compile(negatedContains, field => $"\"{field}\"");
+        var compiledNotEqual = SearchFilterSqlCompiler.Compile(notEqual, field => $"\"{field}\"", SearchFilterSqlDialect.Sqlite);
+        var compiledNotIn = SearchFilterSqlCompiler.Compile(notIn, field => $"\"{field}\"", SearchFilterSqlDialect.Sqlite);
+        var compiledNegatedEqual = SearchFilterSqlCompiler.Compile(negatedEqual, field => $"\"{field}\"", SearchFilterSqlDialect.Sqlite);
+        var compiledNegatedContains = SearchFilterSqlCompiler.Compile(negatedContains, field => $"\"{field}\"", SearchFilterSqlDialect.Sqlite);
 
         Assert.Contains("IS NULL OR", compiledNotEqual.Sql, StringComparison.Ordinal);
-        Assert.Contains("IS NULL OR", compiledNotIn.Sql, StringComparison.Ordinal);
+        Assert.StartsWith("NOT (", compiledNotIn.Sql, StringComparison.Ordinal);
         Assert.Contains("IS NOT NULL AND", compiledNegatedEqual.Sql, StringComparison.Ordinal);
         Assert.StartsWith("NOT (", compiledNegatedEqual.Sql, StringComparison.Ordinal);
         Assert.Contains("IS NOT NULL AND", compiledNegatedContains.Sql, StringComparison.Ordinal);

@@ -126,3 +126,22 @@ See [Lexical, BM25, hybrid, and advanced search](lexical-hybrid-search.md) for t
 sqlite-vec is still pre-v1 upstream. For that reason its dependency and SQL behavior are isolated inside `OnnxTextEmbeddings.NET.SqliteVec` rather than exposed through core.
 
 The project pins a tested sqlite-vec package version and runs real integration tests across supported desktop platforms. A future upstream breaking change can therefore be absorbed by the adapter instead of silently changing core contracts.
+
+## Opt-in narrow payload selection for exact scans
+
+Set `SqliteVecCandidateQuery.UseNarrowExactScan = true` to keep serialized records out of the full eligible-row materialization:
+
+```csharp
+var mapping = semanticMapping with
+{
+    UseNarrowExactScan = true
+};
+```
+
+For the filtered exact-scan path, the adapter first selects SQLite row IDs and exact distances using the same fingerprint, field, metadata, and additional SQL predicates. It limits that narrow result to the candidate budget, then hydrates complete records by row ID in the same SQL statement. Duplicate document IDs and multiple fields therefore remain separate candidate rows. FP32 and INT8 use their existing distance functions and the same shared reranker.
+
+This option is disabled by default during rollout. It does not force an otherwise eligible KNN query onto the scan path, change approximate/exact semantics, or remove required eligibility checks. It requires a `vec0` table with its SQLite `rowid` available. Retrieval diagnostics report `.../FilteredExactScan/NarrowPayload` when the option is used. As before, ordering among exact distance ties has no separate public ordering contract.
+
+A synthetic SQL experiment motivating the option used 20,000 eligible 64-dimensional rows, 8 KB record payloads and 100 winners, with file-backed temporary storage. Median SQL time fell from 554.0 ms to 173.3 ms across five warm alternating runs; this is an experiment result rather than a production speed guarantee. Larger dimensions, smaller payloads, selective predicates, cache state and deployment settings change the benefit. Benchmark representative data and verify recall/reranking before enabling it broadly.
+
+The integration program compares baseline and narrow paths in FP32 and INT8, including tied distances, duplicate item IDs, multiple fields, query weights, absent stored field weights, additional parameterized eligibility, wrong embedding spaces and empty results. A downstream consumer pinned to an earlier NuGet version must wait for a compatible package release before using this option.

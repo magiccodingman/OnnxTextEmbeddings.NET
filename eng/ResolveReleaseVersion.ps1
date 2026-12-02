@@ -50,6 +50,12 @@ if ($floorCandidates.Count -eq 0) {
     $next = [System.Version]::new($floor.Major, $floor.Minor, $floor.Build + 1)
 }
 
+# Identity/filter contract changes require a one-time release floor; subsequent releases resume patch increments.
+if ($config.minimumVersion) {
+    $minimum = [System.Version]::Parse([string]$config.minimumVersion)
+    if ($next -lt $minimum) { $next = $minimum }
+}
+
 $version = "$($next.Major).$($next.Minor).$($next.Build)"
 Write-Host "Resolved release version: $version"
 

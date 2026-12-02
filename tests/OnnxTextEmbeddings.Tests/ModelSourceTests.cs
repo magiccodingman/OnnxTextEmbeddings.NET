@@ -1,6 +1,7 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace OnnxTextEmbeddings.Tests;
 
@@ -31,7 +32,8 @@ public sealed class ModelSourceTests
             Assert.Equal(1024, candidate.Snapshot.ModelMaxTokens);
             Assert.Equal(Path.Combine(temp, "model.onnx"), candidate.Snapshot.ModelPath);
             Assert.Equal(Path.Combine(temp, "tokenizer.json"), candidate.Snapshot.TokenizerPath);
-            Assert.Equal(await ComputeLegacyFingerprintAsync(temp), candidate.Snapshot.EmbeddingSpaceFingerprint);
+            Assert.Equal(await ComputeLegacyFingerprintAsync(temp), candidate.Snapshot.LegacyEmbeddingSpaceFingerprint);
+            Assert.StartsWith(EmbeddingSpaceIdentity.Prefix, candidate.Snapshot.EmbeddingSpaceFingerprint, StringComparison.Ordinal);
         }
         finally
         {
@@ -72,6 +74,50 @@ public sealed class ModelSourceTests
             if (Directory.Exists(temp))
                 Directory.Delete(temp, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task CommittedRemotePromotion_PublishesGenerationDespiteLateCallerCancellation()
+    {
+        using var fixture = new NativeEmbeddingFixture();
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var revision = "r1";
+        var model = NativeEmbeddingFixture.ModelA;
+        var options = new OnnxTextEmbeddingsOptions { DocumentChunkMaxTokens = 64, QueryMaxTokens = 64 };
+        options.Cache.Directory = Path.Combine(fixture.Root, "cache");
+        options.Model.UseHttpManifest(new Uri("https://models.example/manifest.json"));
+        options.Inference.ThreadsPerModel = 1;
+        options.Inference.ConcurrentRequestsPerModel = 1;
+
+        using var http = new HttpClient(new StaticHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/manifest.json" => Json($$"""
+                {"modelId":"test/activation","revision":"{{revision}}","assets":["model.onnx","tokenizer.json"]}
+                """),
+            "/model.onnx" => new(HttpStatusCode.OK) { Content = new ByteArrayContent(Convert.FromBase64String(model)) },
+            "/tokenizer.json" => Json(NativeEmbeddingFixture.CreateTokenizer("null", "null", false)),
+            _ => new(HttpStatusCode.NotFound)
+        }));
+        using var artifacts = new EmbeddingArtifactManager(http, options);
+        await using var service = new TextEmbeddingService(options, artifacts, NullLogger<TextEmbeddingService>.Instance,
+            createRuntime: null, promoteCandidate: async (candidate, token) =>
+            {
+                await artifacts.PromoteAsync(candidate, token);
+                if (candidate.Snapshot.SourceRevision == "r2")
+                    caller.Cancel();
+            });
+
+        var oldQuery = await service.EmbedQueryAsync("alpha", TestContext.Current.CancellationToken);
+        revision = "r2";
+        model = NativeEmbeddingFixture.ModelB;
+
+        Assert.True(await service.UpdateModelAsync(caller.Token));
+        Assert.True(caller.IsCancellationRequested);
+        var newQuery = await service.EmbedQueryAsync("alpha", TestContext.Current.CancellationToken);
+        Assert.Equal("r2", service.ModelInfo!.SourceRevision);
+        Assert.Equal([1f, 0f], oldQuery.Vector.ToFloat32());
+        Assert.Equal([0f, 1f], newQuery.Vector.ToFloat32());
+        Assert.NotEqual(oldQuery.Identity.EmbeddingSpaceFingerprint, newQuery.Identity.EmbeddingSpaceFingerprint);
     }
 
     private static async Task<string> ComputeLegacyFingerprintAsync(string directory)

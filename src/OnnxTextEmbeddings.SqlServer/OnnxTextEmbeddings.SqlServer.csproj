@@ -13,6 +13,8 @@
   <ItemGroup>
     <ProjectReference Include="../OnnxTextEmbeddings/OnnxTextEmbeddings.csproj" />
     <PackageReference Include="Microsoft.Data.SqlClient" />
+    <!-- Pin the patched transitive dependency required by SqlClient (CVE-2026-84008 / CVE-2026-70162). -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" />
   </ItemGroup>
   <ItemGroup>

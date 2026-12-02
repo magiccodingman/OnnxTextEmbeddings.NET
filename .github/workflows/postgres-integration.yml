@@ -41,5 +41,9 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Prepare companion review packages
+        if: github.head_ref == 'fix/engineering-review-2026-11-30' || github.ref_name == 'fix/engineering-review-2026-11-30'
+        uses: ./.github/actions/prepare-review-stack
+
       - name: Run PostgreSQL integration
         run: dotnet run --project tests/OnnxTextEmbeddings.PostgresIntegration/OnnxTextEmbeddings.PostgresIntegration.csproj --configuration Release

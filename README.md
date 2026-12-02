@@ -1,5 +1,7 @@
 # OnnxTextEmbeddings.NET
 
+> **Engineering review branch:** see [implementation and handoff](docs/engineering-review-handoff.md) for the linked PRs, pinned dependency build, migration requirements, validation and remaining experiments. Embedding identity and portable text-filter semantics change in the planned 0.2.0 release.
+
 Local, CPU-friendly text embeddings and lightweight semantic, lexical, and hybrid search for .NET 10.
 
 **No Python. No embedding server. No Hugging Face CLI. No vector database required.** Install a NuGet package, register one service, and the default Jasper ONNX model is downloaded and cached automatically on first use.
