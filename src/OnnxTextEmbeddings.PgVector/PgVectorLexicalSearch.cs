@@ -87,7 +87,8 @@ public sealed class PgVectorLexicalSearch
 
         var portableFilter = SearchFilterSqlCompiler.Compile(
             lexicalQuery.Filter,
-            logical => $"t.{PgVectorSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical))}");
+            logical => $"t.{PgVectorSemanticSearch.QuoteIdentifier(ResolveFilterColumn(lexicalQuery.FilterColumns, logical))}",
+            SearchFilterSqlDialect.PostgreSql);
         var where = new List<string> { $"{searchVector} @@ q.value" };
         if (!string.IsNullOrWhiteSpace(portableFilter.Sql)) where.Add(portableFilter.Sql);
         if (!string.IsNullOrWhiteSpace(lexicalQuery.AdditionalWhereSql)) where.Add($"({lexicalQuery.AdditionalWhereSql})");

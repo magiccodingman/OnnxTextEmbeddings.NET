@@ -27,6 +27,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Prepare companion review packages
+        if: github.head_ref == 'fix/engineering-review-2026-11-30' || github.ref_name == 'fix/engineering-review-2026-11-30'
+        uses: ./.github/actions/prepare-review-stack
+
       - name: Restore
         run: dotnet restore OnnxTextEmbeddings.slnx
 
@@ -36,10 +40,37 @@ jobs:
       - name: Test
         run: dotnet test tests/OnnxTextEmbeddings.Tests/OnnxTextEmbeddings.Tests.csproj --configuration Release --no-build
 
+      - name: Setup Python for evaluation tests
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Test retrieval evaluation harness
+        if: matrix.os == 'ubuntu-latest'
+        run: python -m unittest discover -s eng -p 'test_evaluate_retrieval.py' -v
+
+      - name: Record SRHT-v1 equivalence and isolated timing
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p artifacts
+          dotnet run --file eng/measure-srht.cs --configuration Release --verbosity quiet | tee artifacts/srht-measurement.log
+
+      - name: Upload SRHT measurement
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: srht-measurement
+          path: artifacts/srht-measurement.log
+
       - name: Pack smoke test
         if: matrix.os == 'ubuntu-latest'
         run: |
-          dotnet pack src/OnnxTextEmbeddings/OnnxTextEmbeddings.csproj --configuration Release --no-build --output artifacts
-          dotnet pack src/OnnxTextEmbeddings.PgVector/OnnxTextEmbeddings.PgVector.csproj --configuration Release --no-build --output artifacts
-          dotnet pack src/OnnxTextEmbeddings.SqliteVec/OnnxTextEmbeddings.SqliteVec.csproj --configuration Release --no-build --output artifacts
-          dotnet pack src/OnnxTextEmbeddings.SqlServer/OnnxTextEmbeddings.SqlServer.csproj --configuration Release --no-build --output artifacts
+          pack_args=()
+          if [ "${UseReviewStackPackages:-false}" = "true" ]; then
+            pack_args+=("-p:PackageVersion=0.2.0-review.${GITHUB_RUN_ID}")
+          fi
+          dotnet pack src/OnnxTextEmbeddings/OnnxTextEmbeddings.csproj --configuration Release --no-build --output artifacts "${pack_args[@]}"
+          dotnet pack src/OnnxTextEmbeddings.PgVector/OnnxTextEmbeddings.PgVector.csproj --configuration Release --no-build --output artifacts "${pack_args[@]}"
+          dotnet pack src/OnnxTextEmbeddings.SqliteVec/OnnxTextEmbeddings.SqliteVec.csproj --configuration Release --no-build --output artifacts "${pack_args[@]}"
+          dotnet pack src/OnnxTextEmbeddings.SqlServer/OnnxTextEmbeddings.SqlServer.csproj --configuration Release --no-build --output artifacts "${pack_args[@]}"

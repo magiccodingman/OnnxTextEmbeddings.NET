@@ -26,7 +26,7 @@ public static class EmbeddingVectorMath
         EmbeddingVectorFormat format)
     {
         ArgumentNullException.ThrowIfNull(vector);
-        ValidateVector(vector);
+        Validate(vector);
         if (vector.Format == format)
             return vector;
         return FromFloat32(ToFloat32(vector), format);
@@ -69,6 +69,9 @@ public static class EmbeddingVectorMath
                 throw new EmbeddingVectorFormatException($"Unsupported vector format: {vector.Format}.");
         }
 
+        ValidateInput(result);
+        if (IsInteger(vector.Format))
+            ValidateIntegerPayload(vector);
         return result;
     }
 
@@ -85,13 +88,21 @@ public static class EmbeddingVectorMath
         if (IsInteger(left.Format) && IsInteger(right.Format))
             return IntegerCosine(left, right);
 
+        // The mixed-format path computes its own floating-point norm, but the
+        // integer encoding must still satisfy the same contract as persisted or
+        // integer-only vectors (including its stored inverse norm).
+        if (IsInteger(left.Format)) ValidateIntegerPayload(left);
+        if (IsInteger(right.Format)) ValidateIntegerPayload(right);
+
         double dot = 0;
         double leftNorm = 0;
         double rightNorm = 0;
         for (var i = 0; i < left.Dimensions; i++)
         {
-            var a = ReadComponent(left, i);
-            var b = ReadComponent(right, i);
+            double a = ReadComponent(left, i);
+            double b = ReadComponent(right, i);
+            if (!double.IsFinite(a) || !double.IsFinite(b))
+                throw new EmbeddingVectorFormatException("Embedding vectors cannot contain NaN or infinity.");
             dot += a * b;
             leftNorm += a * a;
             rightNorm += b * b;
@@ -100,20 +111,32 @@ public static class EmbeddingVectorMath
         if (leftNorm <= 0 || rightNorm <= 0)
             return 0;
 
-        return (float)(dot / Math.Sqrt(leftNorm * rightNorm));
+        return Math.Clamp((float)(dot / Math.Sqrt(leftNorm * rightNorm)), -1f, 1f);
     }
 
     public static void NormalizeInPlace(Span<float> values)
     {
         ValidateInput(values);
         double sum = 0;
+        var requiresDoublePrecision = false;
         foreach (var value in values)
-            sum += value * value;
+        {
+            var square = value * value;
+            requiresDoublePrecision |= !float.IsFinite(square) || (square == 0 && value != 0);
+            sum += square;
+        }
+        if (requiresDoublePrecision)
+        {
+            sum = 0;
+            foreach (var value in values) sum += (double)value * value;
+        }
         if (sum <= 0)
             throw new EmbeddingVectorFormatException("Cannot normalize a zero vector.");
         var inv = (float)(1.0 / Math.Sqrt(sum));
         for (var i = 0; i < values.Length; i++)
-            values[i] *= inv;
+            values[i] = float.IsFinite(inv) && inv > 0
+                ? values[i] * inv
+                : (float)(values[i] / Math.Sqrt(sum));
     }
 
     private static EmbeddingVector EncodeFloat32(ReadOnlySpan<float> values)
@@ -135,6 +158,8 @@ public static class EmbeddingVectorMath
         for (var i = 0; i < values.Length; i++)
         {
             var half = (Half)values[i];
+            if (!Half.IsFinite(half))
+                throw new EmbeddingVectorFormatException("A vector component exceeds the finite Float16 range.");
             BinaryPrimitives.WriteUInt16LittleEndian(
                 data.AsSpan(i * 2, 2),
                 BitConverter.HalfToUInt16Bits(half));
@@ -154,6 +179,13 @@ public static class EmbeddingVectorMath
             throw new EmbeddingVectorFormatException("Cannot quantize a zero vector.");
 
         var scale = maxAbs / 127f;
+        if (scale == 0)
+            throw new EmbeddingVectorFormatException("Vector magnitude is too small for the INT8 scale encoding.");
+        // At Float32.MaxValue, rounding the scale upward can make 127 * scale
+        // overflow. One representable step down keeps the encoding finite while
+        // preserving the ordinary quantization path and its existing output bits.
+        if (!float.IsFinite(127f * scale))
+            scale = MathF.BitDecrement(scale);
         var data = new byte[values.Length];
         double integerNormSquared = 0;
         for (var i = 0; i < values.Length; i++)
@@ -184,6 +216,8 @@ public static class EmbeddingVectorMath
             throw new EmbeddingVectorFormatException("Cannot quantize a zero vector.");
 
         var scale = maxAbs / 7f;
+        if (scale == 0)
+            throw new EmbeddingVectorFormatException("Vector magnitude is too small for the INT4 scale encoding.");
         var data = new byte[(values.Length + 1) / 2];
         double integerNormSquared = 0;
         for (var i = 0; i < values.Length; i++)
@@ -217,9 +251,19 @@ public static class EmbeddingVectorMath
         var leftQ = left.Quantization ?? throw new EmbeddingVectorFormatException("Missing quantization metadata.");
         var rightQ = right.Quantization ?? throw new EmbeddingVectorFormatException("Missing quantization metadata.");
         long dot = 0;
+        long leftNorm = 0;
+        long rightNorm = 0;
         for (var i = 0; i < left.Dimensions; i++)
-            dot += ReadIntegerComponent(left, i) * ReadIntegerComponent(right, i);
-        return dot * leftQ.InverseIntegerNorm * rightQ.InverseIntegerNorm;
+        {
+            var a = ReadValidatedIntegerComponent(left, i);
+            var b = ReadValidatedIntegerComponent(right, i);
+            dot += a * b;
+            leftNorm += a * a;
+            rightNorm += b * b;
+        }
+        ValidateInverseNorm(leftQ, leftNorm);
+        ValidateInverseNorm(rightQ, rightNorm);
+        return Math.Clamp(dot * leftQ.InverseIntegerNorm * rightQ.InverseIntegerNorm, -1f, 1f);
     }
 
     private static float ReadComponent(EmbeddingVector vector, int index) => vector.Format switch
@@ -256,6 +300,9 @@ public static class EmbeddingVectorMath
             throw new EmbeddingVectorFormatException("Quantized vector is missing quantization metadata.");
         if (info.Scheme != expected)
             throw new EmbeddingVectorFormatException($"Expected quantization scheme {expected}, found {info.Scheme}.");
+        if (!float.IsFinite(info.Scale) || info.Scale <= 0 ||
+            !float.IsFinite(info.InverseIntegerNorm) || info.InverseIntegerNorm <= 0 || info.InverseIntegerNorm > 1)
+            throw new EmbeddingVectorFormatException("Quantization scale and inverse norm must be positive finite values; inverse norm cannot exceed one.");
         return info;
     }
 
@@ -278,6 +325,57 @@ public static class EmbeddingVectorMath
         }
     }
 
+    /// <summary>
+    /// Validates imported or mutated payloads, including finite values and quantization metadata consistency.
+    /// Call again after mutating Data; vectors must not be mutated concurrently with conversion or scoring.
+    /// Zero floating-point vectors are valid (cosine is zero); zero integer vectors cannot carry a valid inverse norm.
+    /// </summary>
+    public static void Validate(EmbeddingVector vector)
+    {
+        ArgumentNullException.ThrowIfNull(vector);
+        ValidateVector(vector);
+        if (IsInteger(vector.Format))
+        {
+            ValidateIntegerPayload(vector);
+            return;
+        }
+        for (var i = 0; i < vector.Dimensions; i++)
+            if (!float.IsFinite(ReadComponent(vector, i)))
+                throw new EmbeddingVectorFormatException("Embedding vectors cannot contain NaN or infinity.");
+    }
+
+    private static int ReadValidatedIntegerComponent(EmbeddingVector vector, int index)
+    {
+        var value = ReadIntegerComponent(vector, index);
+        if (value == (vector.Format == EmbeddingVectorFormat.Int8 ? -128 : -8))
+            throw new EmbeddingVectorFormatException("Payload contains a value outside the symmetric quantization scheme.");
+        if (!float.IsFinite(value * vector.Quantization!.Scale))
+            throw new EmbeddingVectorFormatException("Quantized payload overflows the finite Float32 range.");
+        return value;
+    }
+
+    private static void ValidateIntegerPayload(EmbeddingVector vector)
+    {
+        long normSquared = 0;
+        var quantization = vector.Quantization!;
+        for (var i = 0; i < vector.Dimensions; i++)
+        {
+            var value = ReadValidatedIntegerComponent(vector, i);
+            normSquared += value * value;
+        }
+        ValidateInverseNorm(quantization, normSquared);
+    }
+
+    private static void ValidateInverseNorm(EmbeddingQuantizationInfo info, long normSquared)
+    {
+        if (normSquared == 0)
+            throw new EmbeddingVectorFormatException("Quantized vectors cannot have a zero integer norm.");
+        var expected = (float)(1.0 / Math.Sqrt(normSquared));
+        // Allow ordinary cross-language floating-point rounding, not arbitrary stored normalization metadata.
+        if (MathF.Abs(info.InverseIntegerNorm - expected) > expected * 1e-6f)
+            throw new EmbeddingVectorFormatException("Stored inverse integer norm does not match the payload.");
+    }
+
     private static void ValidateVector(EmbeddingVector vector)
     {
         if (vector.EncodingVersion != EmbeddingProtocol.VectorEncodingVersion)
@@ -290,11 +388,23 @@ public static class EmbeddingVectorMath
             EmbeddingVectorFormat.Float32 => checked(vector.Dimensions * 4),
             EmbeddingVectorFormat.Float16 => checked(vector.Dimensions * 2),
             EmbeddingVectorFormat.Int8 => vector.Dimensions,
-            EmbeddingVectorFormat.Int4 => (vector.Dimensions + 1) / 2,
+            EmbeddingVectorFormat.Int4 => vector.Dimensions / 2 + vector.Dimensions % 2,
             _ => throw new EmbeddingVectorFormatException($"Unsupported vector format: {vector.Format}.")
         };
 
+        if (vector.Data is null)
+            throw new EmbeddingVectorFormatException("Vector payload cannot be null.");
         if (vector.Data.Length != expectedLength)
             throw new EmbeddingVectorFormatException($"Vector payload length is {vector.Data.Length}; expected {expectedLength}.");
+        if (IsInteger(vector.Format))
+        {
+            _ = RequireQuantization(vector, vector.Format == EmbeddingVectorFormat.Int8
+                ? EmbeddingQuantizationScheme.SymmetricPerVectorInt8V1
+                : EmbeddingQuantizationScheme.SymmetricPerVectorInt4V1);
+            if (vector.Format == EmbeddingVectorFormat.Int4 && (vector.Dimensions & 1) != 0 && (vector.Data[^1] & 0xf0) != 0)
+                throw new EmbeddingVectorFormatException("Unused INT4 padding bits must be zero.");
+        }
+        else if (vector.Quantization is not null)
+            throw new EmbeddingVectorFormatException("Floating-point vectors cannot contain quantization metadata.");
     }
 }

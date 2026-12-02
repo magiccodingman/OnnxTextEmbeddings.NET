@@ -15,6 +15,9 @@ for (var attempt = 1; ; attempt++)
     catch (SqlException) when (attempt < 30) { await Task.Delay(TimeSpan.FromSeconds(3)); }
 }
 
+var filterCases = await OnnxTextEmbeddings.Testing.PortableFilterConformance.VerifyAsync(connection, SearchFilterSqlDialect.SqlServer);
+Console.WriteLine($"PASS {filterCases} portable filter conformance cases (SqlServer).");
+
 var capabilities = await SqlServerSemanticSearch.GetCapabilitiesAsync(connection);
 if (!capabilities.SupportsVectorType || capabilities.MaximumDimensions != 1998)
     throw new InvalidOperationException("SQL Server 2025 VECTOR capability probe failed.");

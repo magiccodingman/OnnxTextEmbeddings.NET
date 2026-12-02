@@ -1,0 +1,20 @@
+{
+  "dependencies": [
+    {
+      "repository": "magiccodingman/ModelArtifacts.NET",
+      "commit": "b8b09a0b11b2324da2c21a1f70086716f1e7c600",
+      "releaseVersion": "0.1.1",
+      "versionProperty": "ModelArtifactsPackageVersion",
+      "project": "src/ModelArtifacts/ModelArtifacts.csproj",
+      "package": "ModelArtifacts.NET"
+    },
+    {
+      "repository": "magiccodingman/OnnxModelRuntime.NET",
+      "commit": "6c3155f39e6071217fe965915cc1b1dec5979b36",
+      "releaseVersion": "0.1.2",
+      "versionProperty": "OnnxModelRuntimePackageVersion",
+      "project": "src/OnnxModelRuntime/OnnxModelRuntime.csproj",
+      "package": "OnnxModelRuntime.NET"
+    }
+  ]
+}

@@ -9,7 +9,7 @@ public sealed class StructuredTextChunkerTests
         var options = new OnnxTextEmbeddingsOptions();
         var chunker = new StructuredTextChunker(tokenizer, options);
 
-        var chunks = chunker.Chunk("hello small world", 10);
+        var chunks = chunker.Chunk("hello small world", 10, TestContext.Current.CancellationToken);
 
         var chunk = Assert.Single(chunks);
         Assert.Equal(ChunkBoundaryKind.WholeDocument, chunk.BoundaryKind);
@@ -25,7 +25,7 @@ public sealed class StructuredTextChunkerTests
         var chunker = new StructuredTextChunker(tokenizer, options);
         var text = "# Backups\n\none two three four five six seven eight nine ten eleven twelve";
 
-        var chunks = chunker.Chunk(text, 7);
+        var chunks = chunker.Chunk(text, 7, TestContext.Current.CancellationToken);
 
         Assert.True(chunks.Count > 1);
         Assert.Contains(chunks.Skip(1), x => x.Context == "Backups");
@@ -41,7 +41,7 @@ public sealed class StructuredTextChunkerTests
         var chunker = new StructuredTextChunker(tokenizer, options);
         var text = "# Backups\n\none two three four five six seven eight nine ten eleven twelve thirteen fourteen";
 
-        var chunks = chunker.Chunk(text, 8);
+        var chunks = chunker.Chunk(text, 8, TestContext.Current.CancellationToken);
 
         Assert.True(chunks.Count > 1);
         Assert.True(chunks[1].TokenRange.Start < chunks[0].TokenRange.End);
@@ -56,7 +56,7 @@ public sealed class StructuredTextChunkerTests
         var chunker = new StructuredTextChunker(tokenizer, options);
         var text = "# Backups\n\none two three four five six seven eight nine ten eleven twelve";
 
-        var chunks = chunker.Chunk(text, 7);
+        var chunks = chunker.Chunk(text, 7, TestContext.Current.CancellationToken);
 
         Assert.True(chunks.Count > 1);
         Assert.All(chunks, chunk => Assert.True(chunk.ModelInput.TokenCount <= 7));
@@ -71,7 +71,7 @@ public sealed class StructuredTextChunkerTests
         var chunker = new StructuredTextChunker(tokenizer, options);
         var text = "```md\n# fake\n```\n\nreal words here";
 
-        var chunks = chunker.Chunk(text, 50);
+        var chunks = chunker.Chunk(text, 50, TestContext.Current.CancellationToken);
 
         Assert.Single(chunks);
         Assert.Empty(chunks[0].HeadingPath);
