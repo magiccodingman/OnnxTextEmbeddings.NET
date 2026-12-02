@@ -7,6 +7,8 @@
 *.nupkg
 *.snupkg
 artifacts/
+.artifacts/
+__pycache__/
 TestResults/
 coverage/
 .DS_Store

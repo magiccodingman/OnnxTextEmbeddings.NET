@@ -6,6 +6,8 @@ using OnnxTextEmbeddings.SqliteVec;
 await using var connection = new SqliteConnection("Data Source=:memory:");
 connection.LoadOnnxTextEmbeddingsSqliteVec();
 await connection.OpenAsync();
+var filterCases = await OnnxTextEmbeddings.Testing.PortableFilterConformance.VerifyAsync(connection, SearchFilterSqlDialect.Sqlite);
+Console.WriteLine($"PASS {filterCases} portable filter conformance cases (Sqlite).");
 var capabilities = await connection.GetSqliteVecCapabilitiesAsync();
 if (string.IsNullOrWhiteSpace(capabilities.Version))
     throw new InvalidOperationException("sqlite-vec did not report a version.");

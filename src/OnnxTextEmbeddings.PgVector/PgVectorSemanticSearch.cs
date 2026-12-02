@@ -94,7 +94,8 @@ public sealed class PgVectorSemanticSearch(ISemanticCandidateReranker reranker)
 
         var portableFilter = SearchFilterSqlCompiler.Compile(
             candidateQuery.Filter,
-            logical => $"t.{QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical))}");
+            logical => $"t.{QuoteIdentifier(ResolveFilterColumn(candidateQuery.FilterColumns, logical))}",
+            SearchFilterSqlDialect.PostgreSql);
         var where = new List<string> { $"{fingerprint} = @ote_fingerprint" };
         if (!string.IsNullOrWhiteSpace(portableFilter.Sql)) where.Add(portableFilter.Sql);
         if (!string.IsNullOrWhiteSpace(candidateQuery.AdditionalWhereSql)) where.Add($"({candidateQuery.AdditionalWhereSql})");

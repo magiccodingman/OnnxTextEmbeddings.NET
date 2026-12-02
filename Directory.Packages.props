@@ -1,10 +1,13 @@
 <Project>
   <PropertyGroup>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <ModelArtifactsPackageVersion>0.1.1</ModelArtifactsPackageVersion>
+    <OnnxModelRuntimePackageVersion>0.1.2</OnnxModelRuntimePackageVersion>
   </PropertyGroup>
+  <Import Project=".artifacts/review-dependencies/Versions.props" Condition="'$(UseReviewStackPackages)' == 'true'" />
   <ItemGroup>
-    <PackageVersion Include="ModelArtifacts.NET" Version="0.1.0" />
-    <PackageVersion Include="OnnxModelRuntime.NET" Version="0.1.1" />
+    <PackageVersion Include="ModelArtifacts.NET" Version="$(ModelArtifactsPackageVersion)" />
+    <PackageVersion Include="OnnxModelRuntime.NET" Version="$(OnnxModelRuntimePackageVersion)" />
     <PackageVersion Include="Microsoft.ML.OnnxRuntime" Version="1.28.0" />
     <PackageVersion Include="Tokenizers.HuggingFace" Version="3.23.1" />
     <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.10" />
@@ -14,6 +17,7 @@
     <PackageVersion Include="Microsoft.Extensions.Logging" Version="10.0.10" />
     <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.10" />
     <PackageVersion Include="Microsoft.Data.SqlClient" Version="7.0.2" />
+    <PackageVersion Include="System.Security.Cryptography.Pkcs" Version="9.0.21" />
     <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.12" />
     <PackageVersion Include="sqlite-vec" Version="0.1.7-alpha.2.1" />
     <PackageVersion Include="Pgvector" Version="0.3.2" />

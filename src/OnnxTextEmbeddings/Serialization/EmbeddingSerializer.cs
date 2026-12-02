@@ -9,6 +9,8 @@ public static class EmbeddingSerializer
     public static string SerializeJson(TextEmbedding embedding, bool indented = false)
     {
         ArgumentNullException.ThrowIfNull(embedding);
+        EnsureSchema(embedding.SchemaVersion);
+        EmbeddingVectorMath.Validate(embedding.Vector);
         var context = indented ? EmbeddingJsonContext.Indented : EmbeddingJsonContext.Compact;
         return JsonSerializer.Serialize(embedding, context.TextEmbedding);
     }
@@ -21,7 +23,7 @@ public static class EmbeddingSerializer
             var value = JsonSerializer.Deserialize(json, EmbeddingJsonContext.Compact.TextEmbedding) ??
                 throw new EmbeddingSerializationException("Embedding JSON contained no record.");
             EnsureSchema(value.SchemaVersion);
-            _ = value.Vector.ToFloat32();
+            EmbeddingVectorMath.Validate(value.Vector);
             return value;
         }
         catch (EmbeddingSerializationException)
@@ -37,6 +39,12 @@ public static class EmbeddingSerializer
     public static string SerializeJson(IReadOnlyList<TextEmbedding> embeddings, bool indented = false)
     {
         ArgumentNullException.ThrowIfNull(embeddings);
+        foreach (var embedding in embeddings)
+        {
+            ArgumentNullException.ThrowIfNull(embedding);
+            EnsureSchema(embedding.SchemaVersion);
+            EmbeddingVectorMath.Validate(embedding.Vector);
+        }
         var context = indented ? EmbeddingJsonContext.Indented : EmbeddingJsonContext.Compact;
         return JsonSerializer.Serialize(embeddings.ToArray(), context.TextEmbeddingArray);
     }
@@ -51,7 +59,7 @@ public static class EmbeddingSerializer
             foreach (var value in values)
             {
                 EnsureSchema(value.SchemaVersion);
-                _ = value.Vector.ToFloat32();
+                EmbeddingVectorMath.Validate(value.Vector);
             }
             return values;
         }
@@ -68,6 +76,8 @@ public static class EmbeddingSerializer
     public static string SerializeJson(QueryEmbedding embedding, bool indented = false)
     {
         ArgumentNullException.ThrowIfNull(embedding);
+        EnsureSchema(embedding.SchemaVersion);
+        EmbeddingVectorMath.Validate(embedding.Vector);
         var context = indented ? EmbeddingJsonContext.Indented : EmbeddingJsonContext.Compact;
         return JsonSerializer.Serialize(embedding, context.QueryEmbedding);
     }
@@ -80,7 +90,7 @@ public static class EmbeddingSerializer
             var value = JsonSerializer.Deserialize(json, EmbeddingJsonContext.Compact.QueryEmbedding) ??
                 throw new EmbeddingSerializationException("Query embedding JSON contained no record.");
             EnsureSchema(value.SchemaVersion);
-            _ = value.Vector.ToFloat32();
+            EmbeddingVectorMath.Validate(value.Vector);
             return value;
         }
         catch (EmbeddingSerializationException)
@@ -96,6 +106,8 @@ public static class EmbeddingSerializer
     public static string SerializeJson(SingleEmbedding embedding, bool indented = false)
     {
         ArgumentNullException.ThrowIfNull(embedding);
+        EnsureSchema(embedding.SchemaVersion);
+        EmbeddingVectorMath.Validate(embedding.Vector);
         var context = indented ? EmbeddingJsonContext.Indented : EmbeddingJsonContext.Compact;
         return JsonSerializer.Serialize(embedding, context.SingleEmbedding);
     }
@@ -108,7 +120,7 @@ public static class EmbeddingSerializer
             var value = JsonSerializer.Deserialize(json, EmbeddingJsonContext.Compact.SingleEmbedding) ??
                 throw new EmbeddingSerializationException("Single-embedding JSON contained no record.");
             EnsureSchema(value.SchemaVersion);
-            _ = value.Vector.ToFloat32();
+            EmbeddingVectorMath.Validate(value.Vector);
             return value;
         }
         catch (EmbeddingSerializationException)
@@ -124,7 +136,7 @@ public static class EmbeddingSerializer
     public static byte[] SerializeVector(EmbeddingVector vector)
     {
         ArgumentNullException.ThrowIfNull(vector);
-        _ = vector.ToFloat32(); // validates the vector without changing it
+        EmbeddingVectorMath.Validate(vector);
 
         var metadataLength = vector.Quantization is null ? 0 : 8;
         const int headerLength = 20;
@@ -165,7 +177,7 @@ public static class EmbeddingSerializer
         var metadataLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[12..16]);
         var payloadLength = BinaryPrimitives.ReadInt32LittleEndian(bytes[16..20]);
         if (dimensions <= 0 || metadataLength < 0 || payloadLength < 0 ||
-            bytes.Length != headerLength + metadataLength + payloadLength)
+            bytes.Length != (long)headerLength + metadataLength + payloadLength)
             throw new EmbeddingSerializationException("Embedding-vector binary lengths are invalid.");
 
         EmbeddingQuantizationInfo? quantization = null;
@@ -195,7 +207,7 @@ public static class EmbeddingSerializer
             Quantization = quantization,
             Data = bytes.Slice(cursor, payloadLength).ToArray()
         };
-        _ = vector.ToFloat32(); // validate payload / format agreement
+        EmbeddingVectorMath.Validate(vector);
         return vector;
     }
 

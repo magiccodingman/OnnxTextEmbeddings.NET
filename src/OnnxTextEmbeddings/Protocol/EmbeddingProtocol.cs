@@ -94,6 +94,11 @@ public sealed record EmbeddingVector
 
 public sealed record EmbeddingIdentity
 {
+    /// <summary>
+    /// Identity-contract version. Records without this property are legacy v1. Dimension reduction retains the
+    /// version even when its derived fingerprint is an opaque hash; the fingerprint itself remains authoritative.
+    /// </summary>
+    public int EmbeddingSpaceIdentityVersion { get; init; } = 1;
     public required string ModelId { get; init; }
     public required string SourceRevision { get; init; }
     public required string EmbeddingSpaceFingerprint { get; init; }

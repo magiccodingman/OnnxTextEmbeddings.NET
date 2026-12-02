@@ -119,3 +119,7 @@ The runtime can recover only while the .NET process remains alive. An OS/contain
 ## Compatibility aliases
 
 The early `WorkerCount`, `ThreadsPerWorker`, and `MaximumAutoThreadsPerWorker` properties remain obsolete aliases. New code should use the model-oriented names.
+
+## Operation ownership
+
+See [generation lifetime and cancellation](embedding-lifecycle-and-identity.md) for update/disposal ordering and [optimization validation](optimization-validation.md) for bounded document work. Runtime cancellation completes only after in-flight execution releases borrowed input; pre-start cancellation still prevents execution.

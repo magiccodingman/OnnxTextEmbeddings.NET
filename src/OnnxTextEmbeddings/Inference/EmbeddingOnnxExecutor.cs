@@ -10,6 +10,7 @@ namespace OnnxTextEmbeddings;
 /// </summary>
 internal sealed class EmbeddingOnnxExecutor : IOnnxModelExecutor<TokenizedModelInput, float[]>
 {
+    internal const string ContractVersion = "first-fp32-output-single-batch-mask-aligned-mean-l2-v2";
     private int _embeddingDimensions;
 
     public int? EmbeddingDimensions
@@ -51,28 +52,35 @@ internal sealed class EmbeddingOnnxExecutor : IOnnxModelExecutor<TokenizedModelI
             throw new ModelValidationException("The ONNX model does not expose an input_ids input.");
 
         cancellationToken.ThrowIfCancellationRequested();
-        using var results = session.Run(inputs);
+        using var runOptions = new RunOptions();
+        using var registration = cancellationToken.Register(static state => ((RunOptions)state!).Terminate = true, runOptions);
+        using var results = Run(session, inputs, runOptions, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         var first = results.FirstOrDefault() ?? throw new ModelValidationException("The ONNX model produced no outputs.");
         var tensor = first.AsTensor<float>();
         var dimensions = tensor.Dimensions.ToArray();
-        var raw = first.AsEnumerable<float>().ToArray();
 
         float[] vector;
-        if (dimensions.Length is 1 or 2)
-            vector = raw;
-        else if (dimensions.Length == 3 && dimensions[0] == 1 && dimensions[1] > 0 && dimensions[2] > 0)
+        if ((dimensions.Length == 1 && dimensions[0] > 0) ||
+            (dimensions.Length == 2 && dimensions[0] == 1 && dimensions[1] > 0))
+            vector = tensor.ToArray();
+        else if (dimensions.Length == 3 && dimensions[0] == 1 && dimensions[1] == sequenceLength && dimensions[1] > 0 && dimensions[2] > 0)
         {
-            var tokens = Math.Min(dimensions[1], sequenceLength);
+            var tokens = dimensions[1];
             var width = dimensions[2];
             vector = new float[width];
+            // ONNX dense tensor memory remains valid until results is disposed. Read it directly
+            // instead of allocating a second sequenceLength * dimensions float array just to pool.
+            ReadOnlySpan<float> dense = tensor is DenseTensor<float> denseTensor ? denseTensor.Buffer.Span : default;
             var included = 0;
             for (var token = 0; token < tokens; token++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (input.AttentionMask[token] == 0)
                     continue;
                 var offset = token * width;
                 for (var d = 0; d < width; d++)
-                    vector[d] += raw[offset + d];
+                    vector[d] += dense.IsEmpty ? tensor.GetValue(offset + d) : dense[offset + d];
                 included++;
             }
 
@@ -90,5 +98,18 @@ internal sealed class EmbeddingOnnxExecutor : IOnnxModelExecutor<TokenizedModelI
 
         EmbeddingVectorMath.NormalizeInPlace(vector);
         return vector;
+    }
+
+    private static IDisposableReadOnlyCollection<DisposableNamedOnnxValue> Run(
+        InferenceSession session,
+        IReadOnlyCollection<NamedOnnxValue> inputs,
+        RunOptions options,
+        CancellationToken cancellationToken)
+    {
+        try { return session.Run(inputs, session.OutputNames, options); }
+        catch (OnnxRuntimeException ex) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException("ONNX embedding inference was canceled.", ex, cancellationToken);
+        }
     }
 }

@@ -17,7 +17,7 @@ internal sealed record PreparedChunk(
 
 internal interface ITextChunker
 {
-    IReadOnlyList<PreparedChunk> Chunk(string text, int modelInputLimit);
+    IReadOnlyList<PreparedChunk> Chunk(string text, int modelInputLimit, CancellationToken cancellationToken = default);
 }
 
 internal sealed class StructuredTextChunker(
@@ -27,9 +27,10 @@ internal sealed class StructuredTextChunker(
     private sealed record Section(int Start, int End, IReadOnlyList<string> HeadingPath);
     private sealed record Piece(int Start, int End, ChunkBoundaryKind BoundaryKind, IReadOnlyList<string> HeadingPath, bool Continuation, int Capacity);
 
-    public IReadOnlyList<PreparedChunk> Chunk(string text, int modelInputLimit)
+    public IReadOnlyList<PreparedChunk> Chunk(string text, int modelInputLimit, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(text);
+        cancellationToken.ThrowIfCancellationRequested();
         if (text.Length == 0)
             return Array.Empty<PreparedChunk>();
 
@@ -42,17 +43,21 @@ internal sealed class StructuredTextChunker(
         if (source.Count <= baseCapacity)
         {
             var whole = new Piece(0, text.Length, ChunkBoundaryKind.WholeDocument, Array.Empty<string>(), false, baseCapacity);
-            return FinalizePieces(text, source, new[] { whole }, modelInputLimit, specialTokens);
+            return FinalizePieces(text, source, new[] { whole }, modelInputLimit, specialTokens, cancellationToken);
         }
 
         var pieces = new List<Piece>();
         foreach (var section in ScanSections(text))
-            SplitSection(text, source, section, baseCapacity, pieces);
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SplitSection(text, source, section, baseCapacity, pieces, cancellationToken);
+        }
 
         // Pack adjacent complete Markdown sections where possible. Split continuations remain isolated.
         var packed = new List<Piece>();
         foreach (var piece in pieces)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (packed.Count > 0 && !piece.Continuation && !packed[^1].Continuation &&
                 packed[^1].BoundaryKind == ChunkBoundaryKind.MarkdownSection && piece.BoundaryKind == ChunkBoundaryKind.MarkdownSection)
             {
@@ -73,7 +78,7 @@ internal sealed class StructuredTextChunker(
             packed.Add(piece);
         }
 
-        return FinalizePieces(text, source, packed, modelInputLimit, specialTokens);
+        return FinalizePieces(text, source, packed, modelInputLimit, specialTokens, cancellationToken);
     }
 
     private void SplitSection(
@@ -81,7 +86,8 @@ internal sealed class StructuredTextChunker(
         TokenizedSource source,
         Section section,
         int baseCapacity,
-        List<Piece> output)
+        List<Piece> output,
+        CancellationToken cancellationToken)
     {
         var fullRange = new Utf16TextRange(section.Start, section.End - section.Start);
         var sectionTokenRange = source.GetTokenRange(fullRange);
@@ -102,6 +108,7 @@ internal sealed class StructuredTextChunker(
         var first = true;
         while (cursor < section.End)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var remainingRange = new Utf16TextRange(cursor, section.End - cursor);
             var remainingTokens = source.GetTokenRange(remainingRange);
             var capacity = first ? baseCapacity : continuationCapacity;
@@ -162,11 +169,12 @@ internal sealed class StructuredTextChunker(
         TokenizedSource source,
         IReadOnlyList<Piece> pieces,
         int modelInputLimit,
-        int specialTokens)
+        int specialTokens,
+        CancellationToken cancellationToken)
     {
         var output = new List<PreparedChunk>(pieces.Count);
         foreach (var piece in pieces)
-            FinalizePieceWithExactLimit(document, source, piece, modelInputLimit, specialTokens, output);
+            FinalizePieceWithExactLimit(document, source, piece, modelInputLimit, specialTokens, output, cancellationToken);
         return output;
     }
 
@@ -176,18 +184,20 @@ internal sealed class StructuredTextChunker(
         Piece piece,
         int modelInputLimit,
         int specialTokens,
-        List<PreparedChunk> output)
+        List<PreparedChunk> output,
+        CancellationToken cancellationToken)
     {
         var remaining = piece;
         while (remaining.Start < remaining.End)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (TryFinalizePiece(document, source, remaining, modelInputLimit, specialTokens, out var finalized))
             {
                 output.Add(finalized!);
                 return;
             }
 
-            var fittingEnd = FindLargestFittingEnd(document, source, remaining, modelInputLimit);
+            var fittingEnd = FindLargestFittingEnd(document, source, remaining, modelInputLimit, cancellationToken);
             if (fittingEnd <= remaining.Start || fittingEnd >= remaining.End)
             {
                 throw new ModelValidationException(
@@ -215,11 +225,13 @@ internal sealed class StructuredTextChunker(
         string document,
         TokenizedSource source,
         Piece piece,
-        int modelInputLimit)
+        int modelInputLimit,
+        CancellationToken cancellationToken)
     {
         var range = source.GetTokenRange(new Utf16TextRange(piece.Start, piece.End - piece.Start));
         for (var tokenCount = range.Length - 1; tokenCount >= 1; tokenCount--)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var candidateEnd = source.CharacterEndForTokenCount(range.Start, tokenCount, piece.End);
             if (candidateEnd <= piece.Start || candidateEnd >= piece.End)
                 continue;

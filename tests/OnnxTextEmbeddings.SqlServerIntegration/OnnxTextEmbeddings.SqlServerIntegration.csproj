@@ -10,4 +10,7 @@
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.Extensions.Logging" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../shared/PortableFilterConformance.cs" Link="PortableFilterConformance.cs" />
+  </ItemGroup>
 </Project>

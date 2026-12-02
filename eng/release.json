@@ -7,5 +7,6 @@
     "OnnxTextEmbeddings.NET.PgVector",
     "OnnxTextEmbeddings.NET.SqliteVec",
     "OnnxTextEmbeddings.NET.SqlServer"
-  ]
+  ],
+  "minimumVersion": "0.2.0"
 }

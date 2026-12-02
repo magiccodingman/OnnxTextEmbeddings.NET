@@ -81,3 +81,7 @@ Search over a precomputed `QueryEmbedding` performs no ONNX inference. For large
 ## Measure your machine
 
 CPU architecture, core count, memory bandwidth, model precision, thread budgets, and request concurrency materially affect throughput. Treat the defaults as a strong starting point and benchmark before adding model instances or overriding concurrency.
+
+## Review optimizations and measurement
+
+The implementation now caches bounded immutable SRHT plans, bounds document inference workers, uses monotonic offset searches where valid, and pools tensor outputs without a full intermediate copy. See [optimization validation](optimization-validation.md) for exact-output tests, measured scope and remaining experiments, and [retrieval evaluation](retrieval-evaluation.md) for held-out quality comparisons.

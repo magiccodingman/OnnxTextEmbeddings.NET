@@ -13,12 +13,16 @@ internal sealed record ModelSnapshot(
     string ModelPath,
     string TokenizerPath,
     int? ModelMaxTokens,
-    bool NormalizeOutput);
+    bool NormalizeOutput)
+{
+    public string LegacyEmbeddingSpaceFingerprint { get; init; } = string.Empty;
+}
 
-internal sealed record ModelCandidate(ArtifactCandidate ArtifactCandidate, ModelSnapshot Snapshot)
+internal sealed record ModelCandidate(ArtifactCandidate ArtifactCandidate, ModelSnapshot Snapshot) : IDisposable
 {
     public bool RequiresPromotion => ArtifactCandidate.RequiresPromotion;
     public bool IsOfflineFallback => ArtifactCandidate.IsOfflineFallback;
+    public void Dispose() => ArtifactCandidate.Dispose();
 }
 
 /// <summary>
@@ -59,8 +63,27 @@ internal sealed class EmbeddingArtifactManager : IDisposable
         try
         {
             var candidate = await manager.ResolveCandidateAsync(forceRemoteCheck, cancellationToken).ConfigureAwait(false);
-            var snapshot = await LoadSnapshotAsync(candidate.Snapshot, cancellationToken).ConfigureAwait(false);
-            return new ModelCandidate(candidate, snapshot);
+            try
+            {
+                var snapshot = await LoadSnapshotAsync(candidate.Snapshot, cancellationToken).ConfigureAwait(false);
+                return new ModelCandidate(candidate, snapshot);
+            }
+            catch (Exception failure)
+            {
+                try
+                {
+                    if (candidate.RequiresPromotion)
+                        await manager.DiscardAsync(candidate, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception cleanupError)
+                {
+                    // Preserve the actionable tokenizer/model validation error; cleanup failure must
+                    // not turn it into a misleading download/discard error.
+                    failure.Data["ArtifactCandidateCleanupError"] = cleanupError;
+                }
+                finally { candidate.Dispose(); }
+                throw;
+            }
         }
         catch (ArtifactSourceException ex)
         {
@@ -75,6 +98,9 @@ internal sealed class EmbeddingArtifactManager : IDisposable
             throw new ModelDownloadException(ex.Message, ex);
         }
     }
+
+    public Task<ArtifactSnapshotLease> AcquireSnapshotLeaseAsync(ModelCandidate candidate, CancellationToken cancellationToken) =>
+        manager.AcquireSnapshotLeaseAsync(candidate.ArtifactCandidate, cancellationToken);
 
     public async Task PromoteAsync(ModelCandidate candidate, CancellationToken cancellationToken)
     {
@@ -132,32 +158,42 @@ internal sealed class EmbeddingArtifactManager : IDisposable
         }
         else
         {
-            modelPath = onnxFiles.FirstOrDefault(path => Path.GetFileName(path).Equals("model.onnx", StringComparison.OrdinalIgnoreCase))
-                ?? (onnxFiles.Length == 1
+            var defaultModels = onnxFiles.Where(path => Path.GetFileName(path).Equals("model.onnx", StringComparison.OrdinalIgnoreCase)).ToArray();
+            modelPath = defaultModels.Length == 1
+                ? defaultModels[0]
+                : onnxFiles.Length == 1
                     ? onnxFiles[0]
-                    : throw new ModelValidationException("The model snapshot contains multiple ONNX files. Configure Model.ModelFile explicitly."));
+                    : throw new ModelValidationException(onnxFiles.Length == 0
+                        ? "The model snapshot does not contain an ONNX model."
+                        : "The model snapshot contains multiple ONNX files. Configure Model.ModelFile explicitly.");
         }
 
-        var tokenizerRelative = snapshot.AssetPaths.FirstOrDefault(path =>
-            Path.GetFileName(path).Equals("tokenizer.json", StringComparison.OrdinalIgnoreCase))
-            ?? throw new ModelValidationException("The model snapshot does not contain tokenizer.json.");
+        var tokenizers = snapshot.AssetPaths.Where(path =>
+            Path.GetFileName(path).Equals("tokenizer.json", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var tokenizerRelative = tokenizers.Length == 1 ? tokenizers[0] : throw new ModelValidationException(
+            tokenizers.Length == 0
+                ? "The model snapshot does not contain tokenizer.json."
+                : "The model snapshot contains multiple tokenizer.json files. Provide an unambiguous source with the tokenizer required by the selected ONNX graph.");
         var tokenizerPath = snapshot.GetAssetPath(tokenizerRelative);
         var (manifestModelId, maxTokens, normalize) = ReadModelMetadata(directory);
 
-        // ArtifactFingerprint answers whether the acquired artifact set changed. EmbeddingSpaceFingerprint answers
-        // whether persisted vectors are comparable. Keep the historical embedding fingerprint algorithm/subset here
-        // so adopting ModelArtifacts.NET cannot invalidate existing vectors (including manifests with extra assets).
-        var embeddingSpaceFingerprint = await ComputeEmbeddingSpaceFingerprintAsync(directory, cancellationToken).ConfigureAwait(false);
+        // v1 identified only a directory, so two selected graphs could falsely share one space.
+        // v2 includes selection and the effective inference/tokenizer contract. The historical digest
+        // is inventory metadata only: it must never authorize silently relabeling old stored vectors.
+        var fingerprints = await ComputeEmbeddingSpaceFingerprintsAsync(snapshot, modelPath, tokenizerPath, cancellationToken).ConfigureAwait(false);
 
         return new ModelSnapshot(
             manifestModelId ?? snapshot.ArtifactSetId,
             snapshot.SourceRevision,
-            embeddingSpaceFingerprint,
+            fingerprints.Current,
             directory,
             modelPath,
             tokenizerPath,
             maxTokens,
-            normalize);
+            normalize)
+        {
+            LegacyEmbeddingSpaceFingerprint = fingerprints.Legacy
+        };
     }
 
     private static IModelArtifactSource CreateSource(ModelOptions model) => model.SourceKind switch
@@ -168,8 +204,7 @@ internal sealed class EmbeddingArtifactManager : IDisposable
             model.Revision,
             model.AccessToken),
         ModelSourceKind.LocalDirectory => new LocalDirectoryArtifactSource(
-            model.LocalDirectory ?? throw new ModelSourceException("No local model directory was configured."),
-            RuntimeSelection),
+            model.LocalDirectory ?? throw new ModelSourceException("No local model directory was configured.")),
         ModelSourceKind.HttpManifest => new HttpManifestArtifactSource(
             model.ManifestUri ?? throw new ModelSourceException("No HTTP model manifest URI was configured.")),
         _ => throw new ModelSourceException($"Unsupported model source: {model.SourceKind}.")
@@ -201,25 +236,49 @@ internal sealed class EmbeddingArtifactManager : IDisposable
         };
     }
 
-    private static async Task<string> ComputeEmbeddingSpaceFingerprintAsync(string directory, CancellationToken cancellationToken)
+    private static async Task<(string Current, string Legacy)> ComputeEmbeddingSpaceFingerprintsAsync(
+        ArtifactSnapshot snapshot,
+        string modelPath,
+        string tokenizerPath,
+        CancellationToken cancellationToken)
     {
-        using var aggregate = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var files = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+        var directory = snapshot.DirectoryPath;
+        var legacyFiles = Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
             .Where(IsEmbeddingFingerprintAsset)
             .OrderBy(path => Path.GetRelativePath(directory, path), StringComparer.Ordinal)
             .ToArray();
+        // Explicit manifests and local model directories can contain external tensors with arbitrary names.
+        // Keep their full snapshot in v2 while retaining the historical suffix filter for v1 inventory.
+        var relativeAssets = snapshot.AssetPaths
+            .Select(path => path.Replace('\\', '/'))
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .ToArray();
+        var currentFiles = relativeAssets.Select(snapshot.GetAssetPath);
+        var hashes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
 
-        foreach (var file in files)
+        foreach (var file in legacyFiles.Concat(currentFiles).Distinct(StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var relative = Path.GetRelativePath(directory, file).Replace('\\', '/');
-            aggregate.AppendData(Encoding.UTF8.GetBytes(relative));
-            aggregate.AppendData([0]);
             await using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024, useAsync: true);
-            aggregate.AppendData(await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false));
+            hashes[file] = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
         }
 
-        return Convert.ToHexString(aggregate.GetHashAndReset()).ToLowerInvariant();
+        using var legacy = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var file in legacyFiles)
+        {
+            legacy.AppendData(Encoding.UTF8.GetBytes(Path.GetRelativePath(directory, file).Replace('\\', '/')));
+            legacy.AppendData([0]);
+            legacy.AppendData(hashes[file]);
+        }
+
+        // Canonical relative paths are sorted after separator normalization for OS-independent identity.
+        var assets = relativeAssets.Select(relative => (relative, hashes[snapshot.GetAssetPath(relative)]));
+        return (
+            EmbeddingSpaceIdentity.Create(
+                Path.GetRelativePath(directory, modelPath).Replace('\\', '/'),
+                Path.GetRelativePath(directory, tokenizerPath).Replace('\\', '/'),
+                assets),
+            Convert.ToHexStringLower(legacy.GetHashAndReset()));
     }
 
     private static bool IsEmbeddingFingerprintAsset(string path)
